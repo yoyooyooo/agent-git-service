@@ -404,7 +404,8 @@ func (s *Service) RetryForgejoPullRequestProjection(ctx context.Context, repoFul
 			queued, err := s.EnqueueForgejoPullRequestProjection(ctx, pr)
 			return projectionJobStatus(queued), err
 		}
-		return ProjectionJobStatus{}, fmt.Errorf("forgejo projection job is terminal failed; inspect drift, then POST projection authority repair: %w", ErrInvalidState)
+		job.PullRequest = pr
+		return ProjectionJobStatus{}, fmt.Errorf("forgejo projection job is terminal failed; next action: %s: %w", projectionJobNextRepairAction(job), ErrInvalidState)
 	}
 	now := time.Now().UTC()
 	if job.Trigger == ForgejoProjectionTriggerActionRebase {
@@ -1278,7 +1279,7 @@ func (s *Service) signalTerminalForgejoProjectionFailure(ctx context.Context, jo
 		ExpectedForgejoSHA: expectedSHA,
 		ActualForgejoSHA:   projectionErr.ActualSHA,
 		CorrelationID:      fmt.Sprintf("projection-job:%d:attempt:%d", job.ID, job.Attempt),
-		RecoveryHint:       "terminal Forgejo projection failed; inspect drift, then call projection authority repair. Do not force-push Forgejo by hand",
+		RecoveryHint:       "terminal Forgejo projection failed; next action: " + projectionJobNextRepairAction(job) + ". Do not force-push Forgejo by hand",
 	}
 	if err := s.RecordForgejoProjectionFailureWithAlert(ctx, repoFullName, []ForgejoRefChange{{Ref: ref, After: expectedSHA}}, projectionErr, metadata); err != nil && !IsProjectionAlertingError(err) {
 		slog.WarnContext(ctx, "record terminal Forgejo projection drift failed", "job_id", jobID, "error", err)

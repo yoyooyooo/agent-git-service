@@ -856,9 +856,17 @@ ags-api GET  /api/v3/repos/example-team/project-one/projection/status | jq '.job
 ags-api POST /api/v3/repos/example-team/project-one/projection/forgejo/pulls/2/retry
 ```
 
-A terminal generic Forgejo projection (`phase=failed_terminal`) is not silent. The failure is recorded as active projection drift and, when the job already has a Forgejo pull request number, AGS adds `ags/status-projection-drift` on that pull request. `next_repair_action` is `call_projection_authority_repair_after_drift_inspection`.
+A terminal generic Forgejo projection (`phase=failed_terminal`) is not silent. The failure is recorded as active projection drift and, when the job already has a Forgejo pull request number, AGS adds `ags/status-projection-drift` on that pull request. Readback derives `next_repair_action` from the failure and the current native PR state:
 
-The repair entry for that terminal state is explicit. It does not accept a normal retry. The caller confirms the current full AGS head SHA, and only a terminal generic job whose error is `non_fast_forward_blocked` or `sha_drift` is requeued. That one attempt tags the Forgejo ref it observes as `ags-projection-backup/<branch>/<observed-sha>`, then lease-pushes the confirmed AGS head over that observed value. The marker is cleared before the push, so a later ordinary projection does not overwrite a diverged ref:
+| Condition | Next action |
+| --- | --- |
+| Open generic PR with `non_fast_forward_blocked` or `sha_drift` | `call_projection_authority_repair_after_drift_inspection` |
+| Permission, authentication or protected-branch failure | `operator_repair_provider_access` |
+| Missing provider repository | `operator_complete_repository_onboarding` |
+| Closed or merged native PR | Inspect its projection history; do not reopen or rewrite terminal facts to retry projection |
+| Terminal action-rebase or another failure | Inspect that action/failure; generic authority repair is not admitted |
+
+The repair entry for eligible open PRs is explicit. It does not accept a normal retry. The caller confirms the current full AGS head SHA, and only a terminal generic job whose error is `non_fast_forward_blocked` or `sha_drift` is requeued. Fixing provider access alone does not make a permission-denied terminal job eligible for this ref-rewrite repair. That one attempt tags the Forgejo ref it observes as `ags-projection-backup/<branch>/<observed-sha>`, then lease-pushes the confirmed AGS head over that observed value. The marker is cleared before the push, so a later ordinary projection does not overwrite a diverged ref:
 
 ```text
 POST /api/v3/repos/{owner}/{repo}/projection/forgejo/pulls/{ags_pr_number}/repair

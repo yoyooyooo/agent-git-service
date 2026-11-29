@@ -120,6 +120,16 @@ func (s *Service) enforceMergePolicy(ctx context.Context, currentUser db.User, p
 		return fmt.Errorf("%w: merge requires repository write access", ErrForbidden)
 	}
 
+	if _, providerOwned := s.ForgejoIntegration.ConfiguredMergeMethod(pr.Repository.FullName); !providerOwned {
+		required, err := s.ForgejoIntegration.ValidatePullRequestProjection(pr.Repository.FullName, pr.HeadRef, pr.BaseRef)
+		if err != nil {
+			return fmt.Errorf("%w: Forgejo projection policy: %v", ErrConflict, err)
+		}
+		if required {
+			return fmt.Errorf("%w: Forgejo PR projection requires an explicit repository merge authority; complete repository onboarding", ErrConflict)
+		}
+	}
+
 	if err := s.enforceConfiguredCIForMerge(ctx, *pr); err != nil {
 		return err
 	}

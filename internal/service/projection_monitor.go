@@ -480,7 +480,9 @@ func (s *Service) GetProjectionStatus(ctx context.Context, repoFullName string) 
 		return ProjectionStatus{}, err
 	}
 	var jobs []db.PullRequestProjectionJob
-	if err := s.DBForCtx(ctx).Preload("Attempts").Where("repository_id = ?", repo.ID).Order("updated_at desc, id desc").Find(&jobs).Error; err != nil {
+	if err := s.DBForCtx(ctx).Preload("Attempts").
+		Preload("PullRequest", func(q *gorm.DB) *gorm.DB { return q.Select("id", "state", "merged") }).
+		Where("repository_id = ?", repo.ID).Order("updated_at desc, id desc").Find(&jobs).Error; err != nil {
 		return ProjectionStatus{}, err
 	}
 	var events []db.ProjectionEvent
@@ -721,7 +723,29 @@ func projectionJobNextRepairAction(job db.PullRequestProjectionJob) string {
 		}
 		return "call_projection_retry"
 	case ForgejoProjectionPhaseFailedTerminal:
-		return "call_projection_authority_repair_after_drift_inspection"
+		if job.PullRequest.Merged {
+			return "inspect_merged_pull_request_projection_history"
+		}
+		if job.PullRequest.State == db.StateClosed {
+			return "inspect_closed_pull_request_projection_history"
+		}
+		if job.Trigger == ForgejoProjectionTriggerActionRebase {
+			return "inspect_terminal_rebase_action"
+		}
+		switch job.LastErrorType {
+		case forgejointegration.ProjectionFailurePermissionDenied,
+			forgejointegration.ProjectionFailureAuthFailed,
+			forgejointegration.ProjectionFailureProtectedBranch:
+			return "operator_repair_provider_access"
+		case forgejointegration.ProjectionFailureRepoMissing:
+			return "operator_complete_repository_onboarding"
+		case forgejointegration.ProjectionFailureNonFastForward,
+			forgejointegration.ProjectionFailureSHADrift:
+			if job.Trigger == ForgejoProjectionTriggerPullRequest && job.PullRequest.State == db.StateOpen {
+				return "call_projection_authority_repair_after_drift_inspection"
+			}
+		}
+		return "inspect_terminal_projection_failure"
 	default:
 		return "inspect_projection_status"
 	}
