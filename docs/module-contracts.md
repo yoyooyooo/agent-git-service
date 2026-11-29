@@ -89,7 +89,7 @@ document the relevant contract below in the same change.
 | `replication` | peer mTLS/export and original-user read-control HTTP adapters; capture and authority stay in the primary Service |
 | `replicationadmin` | database-free remote native-admin registration client and offline, unapplied certificate/peer/binding plans |
 | `githttp` | primary Git Smart HTTP authorization/storage/effect adapter using gitbackend |
-| `integrations` | file-backed integration config loading and translation for Forgejo, GitLab, GitHub, Multica, notifications, and projection watch |
+| `integrations` | file-backed integration config loading and translation; authorized repository mapping/CI persistence and atomic runtime snapshots |
 | `interpreterauthority` | bounded verification and rechecks of interpreter archives, prefix contents, native dependencies and recovery assets from a fixed root registry, plus fixed Linux loader arguments; file evidence does not grant process or execution admission |
 | `gitstore` | on-disk bare repository operations |
 | `graphql` | GitHub GraphQL API surface |
@@ -101,6 +101,7 @@ document the relevant contract below in the same change.
 | `multicafailures` | Multica failed-run polling and projection into AGS incident records |
 | `multicaprojection` | Multica issue/PR metadata projection plus the secret-free typed durable wrapper whose HTTP body is the existing closed `ExternalPRLinkRequest` |
 | `notifications` | Feishu notification dispatchers plus the explicitly typed Multica external-PR terminal dispatcher |
+| `onboardingtest` | isolated service fixtures with temporary SQLite/bare Git and loopback provider REST/Git HTTP for repository initialization tests |
 | `operationcatalog` | AGS-owned standard/privileged operation names, risk classes, canonical aliases, and maintainer intent vocabulary |
 | `operationconstraints` | exact default-operation constraint schemas plus shared JSON-safe integer, branch-ref, and SHA normalization |
 | `oidc` | generic OIDC discovery, device flow, and JWKS-backed ID token verification |
@@ -130,7 +131,7 @@ document the relevant contract below in the same change.
 | `middleware` | auth extraction, request guards, context injection | `service` auth methods, `rest/respond`, `logging`, `metrics`, `ratelimit` | `db`, `gitstore`, REST handlers, GraphQL resolvers |
 | `rest` | HTTP request decode, REST response codes, REST JSON shapes | `service`, `rest/respond`, `rest/transform`, `ratelimit`, `db` model types, `Svc.Git` via `*service.Service` | GORM queries, GraphQL helpers |
 | `graphql` | GraphQL request parse, resolver dispatch, GraphQL response shapes, field filtering | `service`, `db` model types, `rest/respond` for HTTP JSON writeout, selected `Svc.Git` and `Svc.DB` access via `*service.Service` | `rest/transform` |
-| `service` | business rules, persistence orchestration, Git orchestration, domain side effects | `db`, `gitstore`, `artifactretirement`, `cibackend`, `sessionauthority`, `operationcatalog`, `operationconstraints`, `delegationpolicy`, `workloadidentity`, `executioncontext`, `embedding`, `oidc`, `connectedlogin`, `forgejointegration`, `edgeprotocol`, `snapshotstore` | `router`, `middleware`, `rest`, `graphql`, HTTP response helpers |
+| `service` | business rules, persistence orchestration, Git orchestration, domain side effects | `db`, `gitstore`, `artifactretirement`, `cibackend`, `integrations`, `sessionauthority`, `operationcatalog`, `operationconstraints`, `delegationpolicy`, `workloadidentity`, `executioncontext`, `embedding`, `oidc`, `connectedlogin`, `forgejointegration`, `edgeprotocol`, `snapshotstore` | `router`, `middleware`, `rest`, `graphql`, HTTP response helpers |
 | `db` | schema, migrations, seed data, relational model types, shared state constants | GORM and standard library only | `service`, `rest`, `graphql`, `gitstore` |
 | `gitstore` | Git-native repo lifecycle, refs, merge/rebase/diff/content/archive operations | system `git`, go-git, filesystem | `db`, `rest`, `graphql` |
 | `artifactretirement` | deterministic exact-object history retirement and durable local safety gates | system `git`, filesystem | `db`, providers, HTTP surfaces, automatic policy selection |
@@ -811,11 +812,13 @@ Ownership:
 - translate startup `team_authority` into the internal authority set, reject retired `principal_sessions`, and load legacy migration inventory, Forgejo, GitLab, GitHub projection, the disabled-by-default `github_app` file paths, Multica projection, execution-context connector registry, notification, and projection-watch runtime config structs
 - `github_app` is not the PAT-backed `github` projection. Inline app id, private key, webhook secret, client id, client secret, and PEM are rejected. When `github_app.enabled` is false, the loader records paths only and does not open the secret files. When it is true, `app_id_file`, `private_key_file`, and `webhook_secret_file` must each be a regular file owned by the process uid with mode `0600`; symlinks and any other mode, including `0400`, are rejected and the process is not ready. The private key must be one PEM block that parses as PKCS#1, PKCS#8, or EC; a non-empty but unusable key is rejected. The mini deployment constraint is that this process uid is `yoyo`; the loader checks the uid rather than a username so the same rule holds under another local account
 - read secret values from configured secret files without making service-layer decisions
+- persist authorized repository mapping and CI binding changes to the existing YAML and publish both through one immutable runtime snapshot
 
 Rules:
 
-- startup/configuration helper only
-- must not perform runtime projection, notification delivery, or persistence work
+- configuration loading and repository configuration storage only; `service` owns caller authorization, native repository facts and provider orchestration
+- runtime writes require the opt-in repository store, a current snapshot and serialized file ownership; unrelated settings remain startup configuration
+- must not perform provider projection, notification delivery, or database writes
 - must not log or expose raw token values
 
 Current state:
@@ -1186,6 +1189,20 @@ Rules:
 Current state:
 
 - the integration strategy relies on `testharness.New(...)` and `testharness.NewService(...)` rather than mock-only seams
+
+### `onboardingtest`
+
+Provides the shared isolated fixture for service, REST and composition-root
+repository initialization tests. Each fixture owns a temporary SQLite database,
+native bare Git repository, owner-only integrations file and loopback provider
+server. Provider REST policy uses synthetic state while ref reads and initial
+pushes execute real Git smart HTTP through `git http-backend`.
+
+This package is testing-only. Production packages must not import it. It never
+loads workstation configuration, real provider credentials or production data.
+Tests use the real service and repository store to verify persistence, runtime
+activation, permissions and partial results. Cross-repository CLI acceptance can
+reuse the same fixture without replacing the production HTTP handlers.
 
 ## Cross-Cutting Responsibility Contracts
 
