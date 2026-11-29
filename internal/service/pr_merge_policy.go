@@ -85,6 +85,9 @@ func (s *Service) SetPRAutoMerge(ctx context.Context, prID uint, in SetPRAutoMer
 		if !pr.Repository.AllowAutoMerge {
 			return db.PullRequest{}, fmt.Errorf("%w: auto-merge is not allowed for this repository", ErrInvalidState)
 		}
+		if err := s.validateAutoMergeAuthority(pr.Repository.FullName); err != nil {
+			return db.PullRequest{}, err
+		}
 		if expected := strings.TrimSpace(in.ExpectedHeadSHA); expected != "" && !strings.EqualFold(expected, pr.HeadSHA) {
 			return db.PullRequest{}, fmt.Errorf("%w: expected head oid does not match the current pull request head", ErrInvalidState)
 		}
@@ -107,6 +110,16 @@ func (s *Service) SetPRAutoMerge(ctx context.Context, prID uint, in SetPRAutoMer
 	return s.GetPRByID(ctx, prID)
 }
 
+func (s *Service) validateAutoMergeAuthority(repository string) error {
+	if err := s.ForgejoIntegration.ValidateMergeAuthorityConfiguration(repository); err != nil {
+		return fmt.Errorf("%w: %v", ErrConflict, err)
+	}
+	if _, providerOwned := s.ForgejoIntegration.ConfiguredMergeMethod(repository); providerOwned {
+		return fmt.Errorf("%w: automatic provider merge is unsupported; use the standard merge entry with the exact head", ErrInvalidState)
+	}
+	return nil
+}
+
 func (s *Service) enforceMergePolicy(ctx context.Context, currentUser db.User, pr *db.PullRequest) error {
 	if pr == nil {
 		return fmt.Errorf("%w: pull request is required", ErrValidation)
@@ -120,14 +133,8 @@ func (s *Service) enforceMergePolicy(ctx context.Context, currentUser db.User, p
 		return fmt.Errorf("%w: merge requires repository write access", ErrForbidden)
 	}
 
-	if _, providerOwned := s.ForgejoIntegration.ConfiguredMergeMethod(pr.Repository.FullName); !providerOwned {
-		required, err := s.ForgejoIntegration.ValidatePullRequestProjection(pr.Repository.FullName, pr.HeadRef, pr.BaseRef)
-		if err != nil {
-			return fmt.Errorf("%w: Forgejo projection policy: %v", ErrConflict, err)
-		}
-		if required {
-			return fmt.Errorf("%w: Forgejo PR projection requires an explicit repository merge authority; complete repository onboarding", ErrConflict)
-		}
+	if err := s.ForgejoIntegration.ValidateMergeAuthorityConfiguration(pr.Repository.FullName); err != nil {
+		return fmt.Errorf("%w: %v", ErrConflict, err)
 	}
 
 	if err := s.enforceConfiguredCIForMerge(ctx, *pr); err != nil {
@@ -407,6 +414,11 @@ func (s *Service) tryAutoMergePR(ctx context.Context, pr *db.PullRequest) error 
 		return err
 	}
 	if err := s.enforceBranchProtectionAndAutoMergePolicy(ctx, actor, *pr); err != nil {
+		return err
+	}
+	// A status/webhook evaluation is not a provider merge execution context.
+	// Keep existing requests queued instead of advancing the native base locally.
+	if err := s.validateAutoMergeAuthority(pr.Repository.FullName); err != nil {
 		return err
 	}
 
