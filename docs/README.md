@@ -77,5 +77,5 @@ accepted direction, or incremental work that has not fully landed yet.
 - [Monitoring Assets](monitoring/README.md)
 
 - [Outbound attribution](operations/outbound-attribution.md): shared Forgejo/GitHub identity mapping, bounded Sudo recovery, rollback and isolated verification.
-- [Forgejo repository onboarding](operations/forgejo-repository-onboarding.md): explicit operator bootstrap, initial-ref seed and complete repository acceptance.
+- [Forgejo repository onboarding](operations/forgejo-repository-onboarding.md): administrator API and AGSX initialization, atomic mapping/CI activation, host-local bootstrap, initial-ref seed and complete repository acceptance.
 - [GitHub App registration](operations/github-app-registration.md): opt-in manifest creation, owner browser steps, credential reload and App identity checks.

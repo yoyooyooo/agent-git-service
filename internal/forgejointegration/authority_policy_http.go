@@ -81,7 +81,7 @@ func (c *HTTPClient) InspectRepositoryAuthority(ctx context.Context, owner, repo
 				botMatched = true
 			}
 		}
-		state.IntegrationBotAuthorized = !protection.EnablePushWhitelist || botMatched
+		state.IntegrationBotAuthorized = protection.EnablePush && (!protection.EnablePushWhitelist || botMatched)
 		mergeBotMatched := false
 		for _, username := range protection.MergeWhitelistUsernames {
 			username = strings.TrimSpace(username)
@@ -172,7 +172,7 @@ func (c *HTTPClient) ApplyRepositoryAuthority(ctx context.Context, owner, repo, 
 			return err
 		}
 	}
-	if !current.BaseBranchProtected || !current.ForcePushBlocked || current.DirectPushBlocked {
+	if !current.BaseBranchProtected || !current.ForcePushBlocked {
 		body := map[string]any{
 			"branch_name":               baseBranch,
 			"enable_push":               true,
@@ -188,7 +188,9 @@ func (c *HTTPClient) ApplyRepositoryAuthority(ctx context.Context, owner, repo, 
 		if current.BaseBranchProtected {
 			method = http.MethodPatch
 			requestPath = apiPath("/api/v1/repos/%s/%s/branch_protections/%s", owner, repo, baseBranch)
-			delete(body, "branch_name")
+			// Preserve existing push/merge whitelists and administrator policy.
+			// Tightening force-push protection does not authorize opening them.
+			body = map[string]any{"enable_force_push": false}
 		}
 		if err := c.authorityRequest(ctx, method, requestPath, body); err != nil {
 			return err

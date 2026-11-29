@@ -94,28 +94,30 @@ type BranchPolicy struct {
 }
 
 type ForgejoConfig struct {
-	ManagedSSH                forgejointegration.ManagedSSHConfig `yaml:"managed_ssh"`
-	Enabled                   bool                                `yaml:"enabled"`
-	BaseURL                   string                              `yaml:"base_url"`
-	Token                     string                              `yaml:"token"`
-	TokenFile                 string                              `yaml:"token_file"`
-	WebhookSecret             string                              `yaml:"webhook_secret"`
-	WebhookSecretFile         string                              `yaml:"webhook_secret_file"`
-	DefaultOwner              string                              `yaml:"default_owner"`
-	PrivateRepos              bool                                `yaml:"private_repos"`
-	AutoCreateRepo            bool                                `yaml:"auto_create_repo"`
-	AutoPR                    bool                                `yaml:"auto_pr"`
-	DefaultBaseBranch         string                              `yaml:"default_base_branch"`
-	PushGitConfig             []string                            `yaml:"push_git_config"`
-	PushTimeout               string                              `yaml:"push_timeout"`
-	Mirror                    BranchPolicy                        `yaml:"mirror"`
-	PullRequest               BranchPolicy                        `yaml:"pull_request"`
-	Repos                     map[string]ForgejoRepoConfig        `yaml:"repos"`
-	AuthorityPolicy           ForgejoAuthorityPolicyConfig        `yaml:"authority_policy"`
-	ActionsLogDir             string                              `yaml:"actions_log_dir"`
-	ActionsLogBridgeURL       string                              `yaml:"actions_log_bridge_url"`
-	ActionsLogBridgeTokenFile string                              `yaml:"actions_log_bridge_token_file"`
-	ActionsLogBridgeToken     string                              `yaml:"-"`
+	ExplicitRepositoriesOnly    bool                                `yaml:"explicit_repositories_only"`
+	RepositoryOnboardingEnabled bool                                `yaml:"repository_onboarding_enabled"`
+	ManagedSSH                  forgejointegration.ManagedSSHConfig `yaml:"managed_ssh"`
+	Enabled                     bool                                `yaml:"enabled"`
+	BaseURL                     string                              `yaml:"base_url"`
+	Token                       string                              `yaml:"token"`
+	TokenFile                   string                              `yaml:"token_file"`
+	WebhookSecret               string                              `yaml:"webhook_secret"`
+	WebhookSecretFile           string                              `yaml:"webhook_secret_file"`
+	DefaultOwner                string                              `yaml:"default_owner"`
+	PrivateRepos                bool                                `yaml:"private_repos"`
+	AutoCreateRepo              bool                                `yaml:"auto_create_repo"`
+	AutoPR                      bool                                `yaml:"auto_pr"`
+	DefaultBaseBranch           string                              `yaml:"default_base_branch"`
+	PushGitConfig               []string                            `yaml:"push_git_config"`
+	PushTimeout                 string                              `yaml:"push_timeout"`
+	Mirror                      BranchPolicy                        `yaml:"mirror"`
+	PullRequest                 BranchPolicy                        `yaml:"pull_request"`
+	Repos                       map[string]ForgejoRepoConfig        `yaml:"repos"`
+	AuthorityPolicy             ForgejoAuthorityPolicyConfig        `yaml:"authority_policy"`
+	ActionsLogDir               string                              `yaml:"actions_log_dir"`
+	ActionsLogBridgeURL         string                              `yaml:"actions_log_bridge_url"`
+	ActionsLogBridgeTokenFile   string                              `yaml:"actions_log_bridge_token_file"`
+	ActionsLogBridgeToken       string                              `yaml:"-"`
 	// WebBaseURL is the optional browser-reachable web origin for read-only
 	// redirects and CI run selectors on the same configured Forgejo instance.
 	// Empty disables those redirects; it never falls back to base_url.
@@ -536,6 +538,10 @@ func LoadFile(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read integrations config: %w", err)
 	}
+	return parseFile(data)
+}
+
+func parseFile(data []byte) (Config, error) {
 	var retiredSurface struct {
 		Multica map[string]any `yaml:"multica"`
 	}
@@ -1004,6 +1010,7 @@ func (c ForgejoConfig) ToForgejoIntegrationConfig() forgejointegration.Config {
 	}
 	pushTimeout, _ := parseOptionalDuration("forgejo.push_timeout", c.PushTimeout)
 	return forgejointegration.Config{
+		ExplicitRepositoriesOnly: c.ExplicitRepositoriesOnly,
 		ManagedSSH:               c.ManagedSSH,
 		Enabled:                  c.Enabled,
 		BaseURL:                  c.BaseURL,

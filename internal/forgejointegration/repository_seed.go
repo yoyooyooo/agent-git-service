@@ -40,9 +40,12 @@ type RepositorySeedExecutor struct {
 // RepositorySeeder uses the configured projection credential, not the
 // operator's administrative credential, to create the initial provider ref.
 type RepositorySeeder struct {
-	onboarding *RepositoryOnboarding
-	push       GitPusher
+	onboarding  *RepositoryOnboarding
+	push        GitPusher
+	beforeWrite func(context.Context) error
 }
+
+func (s *RepositorySeeder) SetBeforeWrite(check func(context.Context) error) { s.beforeWrite = check }
 
 func NewRepositorySeeder(cfg Config) *RepositorySeeder {
 	return &RepositorySeeder{onboarding: NewRepositoryOnboarding(cfg, RepositoryOnboardingOptions{}), push: seedGitRef}
@@ -178,6 +181,11 @@ func (s *RepositorySeeder) Apply(ctx context.Context, repository, sourceRepo, so
 	request := i.pushRequest(sourceRepo, remoteURL, sourceSHA+":"+ref, target, target.BaseBranch)
 	request.ForceWithLeaseRef = ref
 	request.ForceWithLeaseSHA = strings.Repeat("0", len(sourceSHA))
+	if s.beforeWrite != nil {
+		if err := s.beforeWrite(ctx); err != nil {
+			return plan, err
+		}
+	}
 	pushErr := s.push(ctx, request)
 	// An unknown push response is reconciled by one exact read, never by a
 	// second push. A competing ref creation cannot satisfy the empty-ref lease.

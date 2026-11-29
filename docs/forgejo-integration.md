@@ -555,7 +555,14 @@ New message/webhook-style external calls should use outbound delivery by default
 
 When signed Forgejo workflow actions are enabled, `/readyz` requires an initialized `projection_drift` outbound dispatcher with at least one enabled target. Forgejo authority and permission verification is diagnostic only: `/readyz` never calls Forgejo or waits for a repository scan, and its `forgejo_authority_policy` field reports `degraded` with `diagnostic_only: run forgejo-authority -mode verify`. Missing verifiers, permission failures, policy drift, provider errors and timeouts cannot independently make the service `not_ready`. The backing-store probe retains a four-second budget or the caller's earlier deadline; production callers may retain a 15-second timeout. `AGS_ALLOW_MISSING_PROJECTION_ALERTING=true` remains a visible development/test alerting opt-out. The legacy `AGS_ALLOW_MISSING_FORGEJO_AUTHORITY_POLICY` setting is accepted for compatibility but no longer affects readiness; no permission opt-out is required. Mappings with `enabled: false` remain excluded from independent diagnostics and periodic projection scans.
 
-Use the idempotent onboarding command before enabling workflow actions:
+For repository creation or incomplete mappings, the opt-in administrator API and
+`agsx onboarding plan|apply|status` persist and immediately activate repository
+mapping plus CI policy, bootstrap the provider and verify the initial base. See
+[repository onboarding](operations/forgejo-repository-onboarding.md) for its native
+human site-admin boundary, exact plan fingerprint and incomplete-state readback.
+The API does not change established policy or reload unrelated configuration.
+
+The host-local policy diagnostic remains available before enabling workflow actions:
 
 ```bash
 go run ./cmd/forgejo-authority -config /path/to/integrations.yaml -mode plan
@@ -580,7 +587,8 @@ Git, with or without an attribution map. It must belong to the integration bot
 allowed by the Forgejo protected-branch push policy; being a site administrator
 alone does not bypass `apply_to_admins`. Mapped Git writes retain their dedicated
 managed SSH identity and current AGS admission checks. `authority_policy.operator_token_file`
-/ `operator_token` are used only when explicitly loaded by `cmd/forgejo-authority`;
+/ `operator_token` are used only by the explicitly enabled repository onboarding
+administrator service or when loaded by `cmd/forgejo-authority`;
 they never replace the projection credential. Clearing attribution does not change
 this boundary. Native push diagnostics read `/api/v1/user` with the selected projection credential
 to record its actual login (or `unverified` if observation fails); this does not
@@ -593,7 +601,7 @@ not credentials or provider response bodies. A native protected-branch refusal i
 
 See [outbound attribution](operations/outbound-attribution.md) for the shared identity map, Sudo recovery, audit fields, rollback and real-path verification. Attribution changes the actor of authorized writes, not AGS authorization or the power of the existing admin credential. Read APIs, repository provisioning, branch protection and webhook maintenance remain bot-owned.
 
-The command refuses to run without an enabled `projection_drift` target. `apply` disables Forgejo-native `allow_rebase_update`, grants the named integration bot write collaborator permission when missing, creates or updates base protection so only that bot can push, creates the AGS workflow labels, and creates or updates the signed webhook for `pull_request`, `issues`, and `delete`. It then re-reads provider state; repeated apply on a converged repository creates no duplicate labels, webhook, or protection.
+The command refuses to run without an enabled `projection_drift` target. `apply` disables Forgejo-native `allow_rebase_update`, grants the named integration bot write collaborator permission when missing, creates missing base protection or tightens force-push protection, creates the AGS workflow labels, and creates or updates the signed webhook for `pull_request`, `issues`, and `delete`. Existing push/merge restrictions and administrator policy are preserved. A restrictive whitelist that already admits the configured bot is compatible with onboarding. It then re-reads provider state; repeated apply on a converged repository creates no duplicate labels, webhook, or protection.
 
 Authority verification is not ref convergence verification. Before promotion, also inspect AGS projection status and require exact AGS/Forgejo base SHA and every policy-managed head SHA to match. A branch count is not evidence of convergence. The runtime rebase path still enforces exact preflight, force-with-lease, PR-head verification, and final convergence regardless of onboarding state.
 
@@ -601,7 +609,14 @@ Upgrade order is: configure and verify the Feishu `projection_drift` target; con
 
 ## Repository mapping
 
-`FORGEJO_INTEGRATION_REPO_MAP` is optional. If absent, AGS repo `owner/repo` maps to Forgejo `{FORGEJO_INTEGRATION_DEFAULT_OWNER}/repo` when a default owner is set, otherwise to `owner/repo`.
+`FORGEJO_INTEGRATION_REPO_MAP` is optional in legacy environment-only deployments.
+Without an explicit mapping, the legacy resolver uses the native owner/name; an
+explicit default owner cannot silently redirect another owner's repository.
+File-based deployments can set `forgejo.explicit_repositories_only: true` to
+disable all implicit targets. Deleted/unlisted mappings then perform no provider
+push or PR projection. If global PR projection is enabled, their merges fail
+closed until an explicit authority is configured. Remote repository onboarding
+requires this flag together with `forgejo.repository_onboarding_enabled: true`.
 
 Example:
 

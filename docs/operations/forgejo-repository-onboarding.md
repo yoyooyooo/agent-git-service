@@ -3,7 +3,9 @@
 Official `gh repo create` creates the native AGS repository. It does not create
 the Forgejo repository, select a CI backend, install its policy, or prove a
 projection works. For deployments requiring Forgejo, repository creation is
-incomplete until the operator finishes the sequence below.
+incomplete until its mapping, provider policy, initial base and CI binding are
+verified. A native human site administrator can complete those initialization
+steps remotely with `agsx onboarding plan|apply|status` on an enabled deployment.
 
 `forgejo-authority` is the service's host-local operator tool. Its new
 `onboard-*` and `seed-*` modes each require exactly one explicit AGS repository
@@ -11,12 +13,90 @@ mapping. They do not read another client's configuration, create provider
 credentials, change Git origins, edit the integrations file, restart AGS, or
 merge a PR. Ordinary clients continue to use official Git and gh.
 
-AGSX currently has no remote repository-onboarding command. The server does not
-yet expose a corresponding native administrator extension. Do not replace that
-missing API with a client SSH/token fallback or report that an AGSX setup command
-provisions repositories.
+## Remote initialization
 
-## Prepare the server policy
+The service exposes the administrator extension below. Official `gh repo create`
+still owns native creation. AGSX uses the selected AGS host's official gh
+authentication; it never reads a Forgejo token, opens SSH, or edits a host file.
+
+| Method and path | Contract |
+| --- | --- |
+| `GET /api/ext/v1/repos/{owner}/{repo}/onboarding` | Read configured and loaded policy, provider readiness and exact initial base evidence. |
+| `POST /api/ext/v1/repos/{owner}/{repo}/onboarding/plan` | Read a proposed initialization without writing the provider or configuration. |
+| `POST /api/ext/v1/repos/{owner}/{repo}/onboarding/apply` | Compare the reviewed fingerprint, perform missing steps once, persist and activate both repository policies, and read back. |
+
+The JSON policy fields are `forgejo_repository`, `merge_method`,
+`fast_forward_ack`, `ci_backend`, and `required_checks`; apply also requires
+`expected_plan`. The repository path identifies an existing native repository.
+The service derives its current owner/ID, default branch, visibility, bare path
+and full base SHA. No request accepts an arbitrary source path, URL or credential.
+
+New repositories need an explicit merge method (`fast-forward-only`, `rebase`,
+or `squash`) and required-check policy. `required_checks: []` is an intentional
+empty policy; omission/null means unknown. The default provider destination and
+CI backend come from the server. The CI backend must belong to the same Forgejo
+origin. An existing mapping can have missing policy filled in; onboarding cannot
+retarget it or replace an established merge/CI policy. It is an initializer,
+not a general online policy editor.
+
+Enable remote initialization in the owner-only integrations file through the
+deployment's normal restart procedure:
+
+```yaml
+forgejo:
+  enabled: true
+  explicit_repositories_only: true
+  repository_onboarding_enabled: true
+  # Existing base_url, projection credential, private_repos and default_owner.
+  authority_policy:
+    enabled: true
+    integration_bot: ags-bot
+    webhook_url: https://ags.example.test/api/v3/integrations/forgejo/webhook
+    operator_token_file: /etc/ags/private/forgejo-operator.token
+```
+
+The deployment must also configure the webhook secret, trusted CI backend and an
+enabled `projection_drift` alert target. The file must be a regular, non-symlink
+file owned by the service user with no group/other access. The selected file owns
+the Forgejo section; legacy environment and JSON mapping overrides cannot replace
+the policies written by this API after a restart. Provider administrative and
+projection credentials stay separate server capabilities.
+
+`explicit_repositories_only` opts out of legacy implicit owner/name mapping.
+Unlisted repositories perform no Forgejo push or PR projection. When global PR
+projection is enabled, an unlisted repository's merge fails closed until an
+explicit policy exists. Deleting an obsolete mapping therefore retires its
+projection without a permanent disabled tombstone. Deployments without the flag
+retain their existing default mapping behavior.
+
+Every request rechecks the actual native user and repository permission. A
+repository administrator who is not a site administrator, a delegated session,
+an agent principal, an anonymous caller, and a foreign tenant/DB context cannot
+use this capability. Provider writes and configuration commit recheck the native
+authority, repository identity and source SHA.
+
+Apply serializes writes with an owner-only file lock across AGS processes and
+compares the fresh plan with `expected_plan` before
+provider effects. It atomically replaces the existing YAML and publishes one
+immutable runtime snapshot containing both Forgejo mappings and CI bindings.
+These two repository sections take effect immediately; no restart follows an
+API apply. Other settings remain deployment-owned. Independent file edits cause
+a conflict instead of being overwritten; reload the service through the normal
+configuration workflow before retrying. Stop the service for manual file edits;
+an editor that ignores the lock is not a supported concurrent writer. A repeated converged apply leaves the
+file and provider unchanged.
+
+Responses use `schema: "ags.repository-onboarding.v1"` and report `configured`,
+`loaded`, `provider_ready`, `seeded`, and `ready` separately. `ready` confirms
+initialization only. `remaining_steps` continues to require a real current-head
+PR/CI acceptance. Partial failures retain observed stages and never claim that
+unverified steps succeeded. Unknown create/push responses are read back without
+repeating the write. If the outer apply response is lost, read status and a fresh
+plan before another deliberate apply. A 409 means the plan/configuration changed;
+503 means a prerequisite or provider observation is unavailable. Responses do
+not contain credentials or local bare-repository paths.
+
+## Host-local alternative: prepare the server policy
 
 Use the deployment's existing reviewed configuration workflow. Record the AGS
 repository identity, visibility, current default branch and complete source SHA.
@@ -99,8 +179,9 @@ An unknown create response gets one exact repository readback, never another
 POST. Errors retain completed stages. Inspect a fresh plan before resuming;
 the command does not roll back an already-created repository or erase evidence.
 Reapplying a fresh converged plan makes no provider mutations.
-Existing restrictive push or merge whitelists require operator review; this
-bootstrap command does not clear them to obtain a green result. The plan also
+Existing restrictive push or merge whitelists are preserved. A restriction that
+already admits the configured bot can be verified without rewriting it; one
+that excludes the bot requires operator review. The command also
 records `fast_forward_ack`, but enabling that optional acknowledgement remains an
 explicit repository merge-policy decision, not a side effect of onboarding.
 
@@ -141,10 +222,12 @@ new inspection, not rewriting a provider ref to make the verification green.
 
 ## Finish the complete acceptance
 
-Activate the reviewed mapping and CI policy through the deployment's normal
-restart procedure, then read back its loaded configuration/readiness. No hot
-reload is claimed. Keep the previous configuration as the deployment's rollback
-point until acceptance completes.
+For the host-local alternative, activate the reviewed mapping and CI policy
+through the deployment's normal restart procedure and read back readiness. The
+remote API already persists and activates those two sections and reports
+`configured`/`loaded`; it does not hot-reload unrelated settings. Keep the
+previous configuration as the deployment's rollback point until acceptance
+completes.
 
 Create a real branch and PR with official Git and gh. Verify the AGS PR's saved
 Forgejo association, both exact head SHAs, the current-head required CI jobs and

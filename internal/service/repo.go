@@ -24,6 +24,7 @@ import (
 	"github.com/ngaut/agent-git-service/internal/githubintegration"
 	"github.com/ngaut/agent-git-service/internal/gitlabintegration"
 	"github.com/ngaut/agent-git-service/internal/gitstore"
+	"github.com/ngaut/agent-git-service/internal/integrations"
 	"github.com/ngaut/agent-git-service/internal/multicaprojection"
 	"github.com/ngaut/agent-git-service/internal/sessionauthority"
 	"github.com/ngaut/agent-git-service/internal/wikicatalog"
@@ -57,6 +58,8 @@ type Service struct {
 	ForgejoIntegration *forgejointegration.Integration
 	// CI is selected independently of Git hosting/projection. Nil means native Actions.
 	CI *cibackend.Registry
+	// RepositoryConfiguration is the opt-in, file-owned administrator control.
+	RepositoryConfiguration *integrations.RepositoryStore
 	// ProtectedTokenValues are bootstrap credentials (ADMIN_TOKEN and the seed
 	// token) that the user token API must never delete: losing one locks every
 	// host that shares it out until the process restarts and reseeds it.

@@ -25,29 +25,32 @@ var defaultPushGitConfig = []string{"core.compression=0", "pack.window=0"}
 
 // Config controls the optional AGS -> Forgejo post-push integration.
 type Config struct {
-	Attribution          attribution.Config
-	ManagedSSH           ManagedSSHConfig
-	TokenOwner           string
-	Enabled              bool
-	BaseURL              string
-	WebBaseURL           string // Optional browser-reachable web origin for read-only redirects; no fallback to BaseURL.
-	Token                string // Server-owned Forgejo admin credential.
-	TokenFile            string
-	WebhookSecret        string
-	WebhookSecretFile    string
-	DefaultOwner         string
-	RepoMapFile          string
-	RepoMap              map[string]RepoMapping
-	BranchIncludes       []string // Deprecated alias used for both mirror and PR policies when split policies are unset.
-	BranchExcludes       []string // Deprecated alias used for both mirror and PR policies when split policies are unset.
-	MirrorBranchIncludes []string
-	MirrorBranchExcludes []string
-	PRBranchIncludes     []string
-	PRBranchExcludes     []string
-	AutoCreateRepo       bool
-	AutoPullRequest      bool
-	DefaultBaseBranch    string
-	PrivateRepos         bool
+	// ExplicitRepositoriesOnly disables the historical implicit owner/name mapping.
+	ExplicitRepositoriesOnly bool
+	repositoryMapReader      func() map[string]RepoMapping
+	Attribution              attribution.Config
+	ManagedSSH               ManagedSSHConfig
+	TokenOwner               string
+	Enabled                  bool
+	BaseURL                  string
+	WebBaseURL               string // Optional browser-reachable web origin for read-only redirects; no fallback to BaseURL.
+	Token                    string // Server-owned Forgejo admin credential.
+	TokenFile                string
+	WebhookSecret            string
+	WebhookSecretFile        string
+	DefaultOwner             string
+	RepoMapFile              string
+	RepoMap                  map[string]RepoMapping
+	BranchIncludes           []string // Deprecated alias used for both mirror and PR policies when split policies are unset.
+	BranchExcludes           []string // Deprecated alias used for both mirror and PR policies when split policies are unset.
+	MirrorBranchIncludes     []string
+	MirrorBranchExcludes     []string
+	PRBranchIncludes         []string
+	PRBranchExcludes         []string
+	AutoCreateRepo           bool
+	AutoPullRequest          bool
+	DefaultBaseBranch        string
+	PrivateRepos             bool
 	// PushGitConfig is applied as repeated `git -c <key=value>` options for
 	// Forgejo mirror pushes. Nil uses large-binary-friendly defaults; an empty
 	// non-nil slice disables per-command git config overrides.
@@ -375,6 +378,33 @@ func (i *Integration) WorkflowActionsEnabled() bool {
 	return i != nil && i.cfg.Enabled && strings.TrimSpace(i.cfg.WebhookSecret) != ""
 }
 
+// SetRepositoryMapReader binds the server's immutable configuration snapshot.
+// Composition calls it once before starting handlers or background workers.
+func (i *Integration) SetRepositoryMapReader(read func() map[string]RepoMapping) {
+	i.cfg.repositoryMapReader = read
+	if client, ok := i.client.(*HTTPClient); ok {
+		client.attributionRepositoryReader = func(target string) string {
+			cfg := i.cfg
+			cfg.repositoryMapReader = nil
+			cfg.RepoMap = read()
+			for repository := range cfg.RepoMap {
+				resolved, found, err := cfg.resolveTarget(repository)
+				if err == nil && found && resolved.Enabled && resolved.Owner+"/"+resolved.Repo == target {
+					return repository
+				}
+			}
+			return ""
+		}
+	}
+}
+
+func (c Config) repositoryMap() map[string]RepoMapping {
+	if c.repositoryMapReader != nil {
+		return c.repositoryMapReader()
+	}
+	return c.RepoMap
+}
+
 func (c Config) withDefaults() Config {
 	if c.RepoMap == nil {
 		c.RepoMap = map[string]RepoMapping{}
@@ -441,7 +471,7 @@ func (i *Integration) ConfiguredMergeMethod(repository string) (string, bool) {
 	if i == nil {
 		return "", false
 	}
-	mapping, ok := i.cfg.RepoMap[strings.TrimSpace(repository)]
+	mapping, ok := i.cfg.repositoryMap()[strings.TrimSpace(repository)]
 	if !ok || strings.TrimSpace(mapping.DelegatedMergeMethod) == "" {
 		return "", false
 	}
@@ -453,6 +483,11 @@ func (i *Integration) ConfiguredMergeMethod(repository string) (string, bool) {
 // Unlike optional projection scheduling, a merge cannot ignore mapping errors.
 func (i *Integration) ValidateMergeAuthorityConfiguration(repository string) error {
 	repository = strings.TrimSpace(repository)
+	if i != nil && i.cfg.Enabled && i.cfg.ExplicitRepositoriesOnly && i.cfg.AutoPullRequest {
+		if _, mapped := i.cfg.repositoryMap()[repository]; !mapped {
+			return fmt.Errorf("Forgejo merge authority requires an explicit repository mapping; complete repository onboarding")
+		}
+	}
 	if i == nil || !i.cfg.Enabled || !i.cfg.autoPullRequestFor(repository) {
 		return nil
 	}
@@ -471,10 +506,10 @@ func (i *Integration) ValidateMergeAuthorityConfiguration(repository string) err
 
 // FastForwardAckEnabled reports the repo-local acknowledgement path. Default is off.
 func (i *Integration) FastForwardAckEnabled(repoFullName string) bool {
-	if i == nil || i.cfg.RepoMap == nil {
+	if i == nil || i.cfg.repositoryMap() == nil {
 		return false
 	}
-	mapping, ok := i.cfg.RepoMap[strings.TrimSpace(repoFullName)]
+	mapping, ok := i.cfg.repositoryMap()[strings.TrimSpace(repoFullName)]
 	return ok && mapping.FastForwardAck
 }
 
@@ -494,7 +529,7 @@ func (i *Integration) providerMergeBinding(repoFullName string, repositoryID uin
 	if baseRef == "" || (requireAllowedBase && !i.cfg.MirrorBranchEnabled(baseRef)) {
 		return ProviderMergeBinding{}, fmt.Errorf("provider merge base is unavailable")
 	}
-	mapping, ok := i.cfg.RepoMap[repoFullName]
+	mapping, ok := i.cfg.repositoryMap()[repoFullName]
 	method := ""
 	if ok {
 		method = strings.TrimSpace(mapping.DelegatedMergeMethod)
@@ -1627,11 +1662,11 @@ func (i *Integration) HandlePushWithResult(ctx context.Context, ev PushEvent) (P
 	if len(mirrorChanges) == 0 {
 		return out, nil
 	}
-	target, err := i.cfg.requireTargetFor(ev.RepoFullName)
+	target, found, err := i.cfg.resolveTarget(ev.RepoFullName)
 	if err != nil {
 		return out, err
 	}
-	if !target.Enabled {
+	if !found || !target.Enabled {
 		return out, nil
 	}
 	remoteURL, err := i.cfg.authenticatedRemoteURL(target)
@@ -1704,8 +1739,8 @@ func (i *Integration) ConfiguredRepoFullNames() []string {
 	if i == nil {
 		return nil
 	}
-	repos := make([]string, 0, len(i.cfg.RepoMap))
-	for repo, mapping := range i.cfg.RepoMap {
+	repos := make([]string, 0, len(i.cfg.repositoryMap()))
+	for repo, mapping := range i.cfg.repositoryMap() {
 		if mapping.Enabled != nil && !*mapping.Enabled {
 			continue
 		}
@@ -1729,7 +1764,7 @@ func (i *Integration) ResolveMergedPullRequestRepo(event MergedPullRequestEvent)
 	if externalRepo == "" || head == "" || base == "" {
 		return "", false
 	}
-	for repoFullName := range i.cfg.RepoMap {
+	for repoFullName := range i.cfg.repositoryMap() {
 		target, err := i.cfg.requireTargetFor(repoFullName)
 		if err != nil || !target.Enabled {
 			continue
@@ -1763,7 +1798,10 @@ func (c Config) requireTargetFor(repoFullName string) (TargetRepo, error) {
 	return target, nil
 }
 func (c Config) resolveTarget(repoFullName string) (TargetRepo, bool, error) {
-	mapping, mapped := c.RepoMap[repoFullName]
+	mapping, mapped := c.repositoryMap()[repoFullName]
+	if !mapped && c.ExplicitRepositoriesOnly {
+		return TargetRepo{}, false, nil
+	}
 	if mapped && mapping.Enabled != nil && !*mapping.Enabled {
 		return TargetRepo{Enabled: false}, true, nil
 	}
@@ -1801,7 +1839,11 @@ func (c Config) resolveTarget(repoFullName string) (TargetRepo, bool, error) {
 }
 
 func (c Config) autoPullRequestFor(repoFullName string) bool {
-	if override := c.RepoMap[repoFullName].AutoPR; override != nil {
+	mapping, mapped := c.repositoryMap()[repoFullName]
+	if !mapped && c.ExplicitRepositoriesOnly {
+		return false
+	}
+	if override := mapping.AutoPR; override != nil {
 		return *override
 	}
 	return c.AutoPullRequest

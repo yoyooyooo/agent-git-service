@@ -65,6 +65,7 @@ func mustBuildExtensionRestOpenAPISpec() []byte {
 				"AccessGrantTransportSessionReceiptV1": accessGrantTransportSessionReceiptOpenAPISchema(),
 				"OutboundDeliveryV1":                   outboundDeliveryOpenAPISchema(),
 				"MulticaExternalPRLinkRequestV1":       multicaExternalPRLinkRequestOpenAPISchema(),
+				"RepositoryOnboardingV1":               repositoryOnboardingOpenAPISchema(),
 			},
 		},
 		"x-agent-git-service": map[string]any{
@@ -235,6 +236,15 @@ func buildGitHubCompatibleOpenAPIPaths() map[string]any {
 
 func buildRESTOpenAPIPaths() map[string]any {
 	return map[string]any{
+		"/api/ext/v1/repos/{owner}/{repo}/onboarding": map[string]any{
+			"get": repositoryOnboardingOpenAPIOperation("status"),
+		},
+		"/api/ext/v1/repos/{owner}/{repo}/onboarding/plan": map[string]any{
+			"post": repositoryOnboardingOpenAPIOperation("plan"),
+		},
+		"/api/ext/v1/repos/{owner}/{repo}/onboarding/apply": map[string]any{
+			"post": repositoryOnboardingOpenAPIOperation("apply"),
+		},
 		"/api/ext/v1/repos/{owner}/{repo}/provider/pulls": map[string]any{
 			"get": operation("listProviderPullRequests", "Read a live provider PR page, including PRs without a current AGS mapping. Requires native repository read permission; delegated sessions are rejected. Follow Link or next_page until an empty page, even after a short page. Provider order is oldest first.", auth(), nil, providerInventoryOpenAPIParameters(), providerObservationOpenAPIResponses("list")),
 		},
