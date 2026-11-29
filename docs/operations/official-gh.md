@@ -47,6 +47,14 @@ disables returns the same conflict from REST and GraphQL before any ref moves.
 
 ## Standard merge
 
+Native and provider merges enforce the caller's current repository write access,
+configured CI and branch protection before changing Git refs. A repository with
+enabled Forgejo PR projection also needs an explicit `delegated_merge_method`
+in its server-owned repository mapping. Missing merge authority blocks the merge
+until onboarding is complete; it cannot silently select a native merge while
+projection is pending or failed. Deployments without Forgejo PR projection,
+including explicitly disabled mappings, retain native merge support.
+
 Standard REST `sha` and GraphQL `expectedHeadOid` are enforced, including
 `gh pr merge --match-head-commit`. When the configured provider authority permits
 only fast-forward merges, standard `--merge` and `--rebase` both select that

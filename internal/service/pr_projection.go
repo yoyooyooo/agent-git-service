@@ -102,6 +102,7 @@ func (s *Service) PullRequestProjectionJob(ctx context.Context, pullRequestID ui
 	var job db.PullRequestProjectionJob
 	err := s.DBForCtx(ctx).
 		Preload("Attempts").
+		Preload("PullRequest", func(q *gorm.DB) *gorm.DB { return q.Select("id", "state", "merged") }).
 		Where("pull_request_id = ? AND provider = ?", pullRequestID, ProjectionProviderForgejo).
 		Where(clause.IN{Column: "trigger", Values: []any{ForgejoProjectionTriggerPullRequest, ForgejoProjectionTriggerActionRebase}}).
 		First(&job).Error

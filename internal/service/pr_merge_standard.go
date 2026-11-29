@@ -124,6 +124,12 @@ func (s *Service) MergeStandardPR(ctx context.Context, repository string, number
 			}
 		}
 	}
+	// The native executor below only changes Git and records the result. Unlike
+	// the provider executor above, it does not authorize the actor or enforce CI
+	// and branch protection, so this path must perform that policy check once.
+	if e = s.enforceMergePolicy(ctx, actor, &pr); e != nil {
+		return pr, e
+	}
 	base, e := s.Git.HeadSHA(ctx, repository, pr.BaseRef)
 	if e != nil {
 		return pr, e
