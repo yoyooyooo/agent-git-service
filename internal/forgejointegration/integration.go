@@ -448,6 +448,27 @@ func (i *Integration) ConfiguredMergeMethod(repository string) (string, bool) {
 	return strings.TrimSpace(mapping.DelegatedMergeMethod), true
 }
 
+// ValidateMergeAuthorityConfiguration refuses native merge fallback when PR
+// projection is enabled but its repository mapping or merge authority is missing.
+// Unlike optional projection scheduling, a merge cannot ignore mapping errors.
+func (i *Integration) ValidateMergeAuthorityConfiguration(repository string) error {
+	repository = strings.TrimSpace(repository)
+	if i == nil || !i.cfg.Enabled || !i.cfg.autoPullRequestFor(repository) {
+		return nil
+	}
+	target, found, err := i.cfg.resolveTarget(repository)
+	if err != nil {
+		return err
+	}
+	if !found || !target.Enabled {
+		return nil
+	}
+	if _, configured := i.ConfiguredMergeMethod(repository); !configured {
+		return fmt.Errorf("Forgejo PR projection requires an explicit repository merge authority; complete repository onboarding")
+	}
+	return nil
+}
+
 // FastForwardAckEnabled reports the repo-local acknowledgement path. Default is off.
 func (i *Integration) FastForwardAckEnabled(repoFullName string) bool {
 	if i == nil || i.cfg.RepoMap == nil {
@@ -1776,11 +1797,14 @@ func (c Config) resolveTarget(repoFullName string) (TargetRepo, bool, error) {
 	if base == "" {
 		base = c.DefaultBaseBranch
 	}
-	autoPR := c.AutoPullRequest
-	if mapping.AutoPR != nil {
-		autoPR = *mapping.AutoPR
+	return TargetRepo{Owner: owner, Repo: repo, BaseBranch: base, AutoPR: c.autoPullRequestFor(repoFullName), Enabled: true}, true, nil
+}
+
+func (c Config) autoPullRequestFor(repoFullName string) bool {
+	if override := c.RepoMap[repoFullName].AutoPR; override != nil {
+		return *override
 	}
-	return TargetRepo{Owner: owner, Repo: repo, BaseBranch: base, AutoPR: autoPR, Enabled: true}, true, nil
+	return c.AutoPullRequest
 }
 
 func ownerFromFullName(fullName string) string {

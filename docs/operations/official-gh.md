@@ -52,8 +52,15 @@ configured CI and branch protection before changing Git refs. A repository with
 enabled Forgejo PR projection also needs an explicit `delegated_merge_method`
 in its server-owned repository mapping. Missing merge authority blocks the merge
 until onboarding is complete; it cannot silently select a native merge while
-projection is pending or failed. Deployments without Forgejo PR projection,
+projection is pending or failed. Mapping errors, including a missing explicit
+mapping for another owner, also block the merge. Deployments without Forgejo PR projection,
 including explicitly disabled mappings, retain native merge support.
+
+Provider auto-merge is not implemented. AGS refuses new auto-merge requests for
+repositories requiring Forgejo PR projection or using provider merge authority.
+Previously queued requests remain open and queued; status or webhook processing
+cannot merge them locally. Disabling auto-merge is still supported. Use an
+explicit standard `gh pr merge --match-head-commit` request for provider merges.
 
 Standard REST `sha` and GraphQL `expectedHeadOid` are enforced, including
 `gh pr merge --match-head-commit`. When the configured provider authority permits
