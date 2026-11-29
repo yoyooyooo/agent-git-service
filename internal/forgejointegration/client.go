@@ -22,13 +22,15 @@ const (
 
 // HTTPClient calls Forgejo's Gitea-compatible REST API.
 type HTTPClient struct {
-	baseURL          string
-	token            string
-	client           *http.Client
-	attribution      attribution.Config
-	attributionRepos map[string]string
-	tokenOwner       string
-	admin            bool // Server composition uses an admin token, without repository grants.
+	baseURL                     string
+	token                       string
+	client                      *http.Client
+	attribution                 attribution.Config
+	attributionRepos            map[string]string
+	attributionRepositoryReader func(string) string
+	beforeWrite                 func(context.Context) error
+	tokenOwner                  string
+	admin                       bool // Server composition uses an admin token, without repository grants.
 }
 
 // NewHTTPClient constructs a Forgejo REST client.
@@ -638,6 +640,11 @@ func (c *HTTPClient) request(ctx context.Context, method, apiPath string, body a
 }
 
 func (c *HTTPClient) rawRequest(ctx context.Context, method, apiPath string, body any, sudo string) (int, []byte, error) {
+	if method != http.MethodGet && method != http.MethodHead && c.beforeWrite != nil {
+		if err := c.beforeWrite(ctx); err != nil {
+			return 0, nil, err
+		}
+	}
 	var reader io.Reader
 	if body != nil {
 		payload, err := json.Marshal(body)

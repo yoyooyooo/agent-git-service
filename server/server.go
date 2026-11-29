@@ -240,6 +240,10 @@ func initServiceDeps(cfg config.Config, database *gorm.DB, store *gitstore.Store
 	wikiBlob := wikicatalog.NewBlobStore(dataRoot)
 	wikiCat := wikicatalog.New(database, wikiBlob)
 
+	repositoryConfiguration, err := initRepositoryConfiguration(cfg)
+	if err != nil {
+		return deps, fmt.Errorf("repository onboarding: %w", err)
+	}
 	forgejoIntegration, err := initForgejoIntegration(cfg, database)
 	if err != nil {
 		return deps, fmt.Errorf("forgejo integration: %w", err)
@@ -297,6 +301,9 @@ func initServiceDeps(cfg config.Config, database *gorm.DB, store *gitstore.Store
 	if err != nil {
 		return deps, fmt.Errorf("CI backends: %w", err)
 	}
+	if err := bindRepositoryConfiguration(repositoryConfiguration, forgejoIntegration, ciBackends); err != nil {
+		return deps, fmt.Errorf("repository onboarding: %w", err)
+	}
 	svcDeps := &service.Service{
 		Ctx:                                srvCtx,
 		DB:                                 database,
@@ -311,6 +318,7 @@ func initServiceDeps(cfg config.Config, database *gorm.DB, store *gitstore.Store
 		ProtectedTokenValues:               protectedTokenValues(cfg),
 		ForgejoIntegration:                 forgejoIntegration,
 		CI:                                 ciBackends,
+		RepositoryConfiguration:            repositoryConfiguration,
 		ForgejoProjectionWorkerTimeout:     cfg.ForgejoProjectionWorkerTimeout,
 		ForgejoProjectionWorkerMaxAttempts: cfg.ForgejoProjectionWorkerMaxAttempts,
 		ForgejoProjectionWorkerRetryDelay:  cfg.ForgejoProjectionWorkerRetryDelay,

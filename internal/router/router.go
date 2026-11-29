@@ -557,6 +557,9 @@ func registerRepoRoutes(r chi.Router, handlers *rest.Deps) {
 }
 
 func registerProjectionRoutes(r chi.Router, handlers *rest.Deps) {
+	r.Get("/api/ext/v1/repos/{owner}/{repo}/onboarding", handlers.GetRepositoryOnboarding)
+	r.Post("/api/ext/v1/repos/{owner}/{repo}/onboarding/plan", handlers.PlanRepositoryOnboarding)
+	r.Post("/api/ext/v1/repos/{owner}/{repo}/onboarding/apply", handlers.ApplyRepositoryOnboarding)
 	r.Get("/api/ext/v1/repos/{owner}/{repo}/provider/git/ref", handlers.GetProviderGitRef)
 	r.Get("/api/ext/v1/repos/{owner}/{repo}/provider/pulls", handlers.ListProviderPullRequests)
 	r.Get("/api/ext/v1/repos/{owner}/{repo}/provider/pulls/{provider_number}", handlers.GetProviderPullRequest)

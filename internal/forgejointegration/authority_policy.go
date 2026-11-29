@@ -286,15 +286,15 @@ type authorityPolicyTarget struct {
 func (t authorityPolicyTarget) externalRepo() string { return t.owner + "/" + t.repo }
 
 func (i *Integration) authorityPolicyTargets() ([]authorityPolicyTarget, error) {
-	agsRepos := make([]string, 0, len(i.cfg.RepoMap))
-	for agsRepo := range i.cfg.RepoMap {
+	agsRepos := make([]string, 0, len(i.cfg.repositoryMap()))
+	for agsRepo := range i.cfg.repositoryMap() {
 		agsRepos = append(agsRepos, agsRepo)
 	}
 	sort.Strings(agsRepos)
 	seen := map[string]string{}
 	targets := make([]authorityPolicyTarget, 0, len(agsRepos))
 	for _, agsRepo := range agsRepos {
-		mapping := i.cfg.RepoMap[agsRepo]
+		mapping := i.cfg.repositoryMap()[agsRepo]
 		if mapping.Enabled != nil && !*mapping.Enabled {
 			continue
 		}

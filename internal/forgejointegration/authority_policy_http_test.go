@@ -113,3 +113,45 @@ func TestMergeWhitelistWithIntegrationBotPreservesExistingHumans(t *testing.T) {
 		t.Fatalf("merge whitelist=%v", got)
 	}
 }
+
+func TestAuthorityRepairPreservesExistingRestrictedProtection(t *testing.T) {
+	for _, forceBlocked := range []bool{true, false} {
+		t.Run(map[bool]string{true: "hook only", false: "tighten force push"}[forceBlocked], func(t *testing.T) {
+			protectionWrites, hooks := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				switch r.URL.Path {
+				case "/api/v1/repos/team/widget/branch_protections/main":
+					protectionWrites++
+					if r.Method != http.MethodPatch || len(body) != 1 || body["enable_force_push"] != false {
+						t.Fatalf("existing restrictions weakened: %#v", body)
+					}
+				case "/api/v1/repos/team/widget/hooks/9":
+					hooks++
+				default:
+					t.Errorf("unexpected mutation %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			state := RepositoryAuthorityState{BaseBranchProtected: true, ForcePushBlocked: forceBlocked, DirectPushBlocked: true, IntegrationBotCollaborator: true, IntegrationBotAuthorized: true, IntegrationBotMergeAuthorized: true, WebhookID: 9, WebhookActive: false, Labels: map[string]bool{}}
+			for _, label := range authorityWorkflowLabels {
+				state.Labels[label] = true
+			}
+			client := NewHTTPClient(server.URL, "fixture-token")
+			if err := client.ApplyRepositoryAuthority(context.Background(), "team", "widget", "main", "https://native.example.test/hook", "fixture-secret", "ags-bot", state); err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if !forceBlocked {
+				want = 1
+			}
+			if protectionWrites != want || hooks != 1 {
+				t.Fatalf("unexpected writes protection=%d hook=%d", protectionWrites, hooks)
+			}
+		})
+	}
+}

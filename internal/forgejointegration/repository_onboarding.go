@@ -47,7 +47,7 @@ type RepositoryOnboardingResult struct {
 	Stages []string                 `json:"completed_stages"`
 }
 
-// RepositoryOnboarding is a host-local operator capability. It uses an
+// RepositoryOnboarding is a server/operator capability. It uses an
 // explicitly loaded operator credential and never exposes it to AGS callers.
 type RepositoryOnboarding struct {
 	integration    *Integration
@@ -55,19 +55,23 @@ type RepositoryOnboarding struct {
 	requireActions bool
 }
 
-type RepositoryOnboardingOptions struct{ RequireActions bool }
+type RepositoryOnboardingOptions struct {
+	RequireActions bool
+	BeforeWrite    func(context.Context) error
+}
 
 func NewRepositoryOnboarding(cfg Config, options RepositoryOnboardingOptions) *RepositoryOnboarding {
 	// Do not use New's admin-assumed client: the administrator's access says
 	// nothing about the separately configured projection executor's grant.
 	client := NewHTTPClient(cfg.BaseURL, cfg.Token)
+	client.beforeWrite = options.BeforeWrite
 	return &RepositoryOnboarding{integration: New(cfg, client, nil), client: client, requireActions: options.RequireActions}
 }
 
 func (o *RepositoryOnboarding) target(repository string) (authorityPolicyTarget, error) {
 	i := o.integration
 	repository = strings.TrimSpace(repository)
-	mapping, ok := i.cfg.RepoMap[repository]
+	mapping, ok := i.cfg.repositoryMap()[repository]
 	if !ok {
 		return authorityPolicyTarget{}, fmt.Errorf("onboarding requires one explicit AGS repository mapping")
 	}
@@ -94,8 +98,8 @@ func (o *RepositoryOnboarding) Plan(ctx context.Context, repository string) (Rep
 	plan := RepositoryOnboardingPlan{
 		Schema: "ags.forgejo-onboarding.v1", AGSRepo: target.agsRepo,
 		ForgejoRepo: target.externalRepo(), BaseBranch: target.baseBranch,
-		Private: i.cfg.PrivateRepos, MergeMethod: i.cfg.RepoMap[target.agsRepo].DelegatedMergeMethod,
-		FastForwardAck: i.cfg.RepoMap[target.agsRepo].FastForwardAck,
+		Private: i.cfg.PrivateRepos, MergeMethod: i.cfg.repositoryMap()[target.agsRepo].DelegatedMergeMethod,
+		FastForwardAck: i.cfg.repositoryMap()[target.agsRepo].FastForwardAck,
 		RequireActions: o.requireActions,
 		Changes:        []string{}, Blockers: []string{},
 		RemainingSteps: []string{"activate_and_read_back_server_mapping_and_ci_policy", "seed_and_compare_ags_provider_refs", "verify_current_head_pr_projection_and_required_checks"},
@@ -127,8 +131,8 @@ func (o *RepositoryOnboarding) Plan(ctx context.Context, repository string) (Rep
 			return plan, err
 		}
 		plan.Authority = &authority
-		if authority.DirectPushBlocked {
-			plan.Blockers = append(plan.Blockers, "existing_push_whitelist_requires_operator_review")
+		if authority.BaseBranchProtected && !authority.IntegrationBotAuthorized {
+			plan.Blockers = append(plan.Blockers, "existing_push_policy_requires_operator_review")
 		}
 		if authority.BaseBranchProtected && !authority.IntegrationBotMergeAuthorized {
 			plan.Blockers = append(plan.Blockers, "existing_merge_whitelist_excludes_integration_bot")

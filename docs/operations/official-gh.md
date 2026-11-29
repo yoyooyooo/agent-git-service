@@ -47,6 +47,14 @@ disables returns the same conflict from REST and GraphQL before any ref moves.
 
 ## Standard merge
 
+For new Forgejo-backed repositories, `gh repo create` creates the native repository
+and `agsx onboarding plan|apply|status` completes the server-owned mapping, provider
+bootstrap, exact initial base and CI binding. The administrator extension uses
+native human site-admin permission and the official gh host credential. Provider
+tokens and local paths stay on the service. See [repository onboarding](forgejo-repository-onboarding.md)
+for opt-in configuration and the difference between initialization readiness and
+real PR/CI acceptance.
+
 Native and provider merges enforce the caller's current repository write access,
 configured CI and branch protection before changing Git refs. A repository with
 enabled Forgejo PR projection also needs an explicit `delegated_merge_method`

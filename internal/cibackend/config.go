@@ -51,9 +51,23 @@ type Selection struct {
 	Binding   Binding
 }
 type Registry struct {
-	config     Config
-	backends   map[string]Backend
-	namespaces map[string]string
+	config                   Config
+	repositoryBindingsReader func() map[string]Binding
+	backends                 map[string]Backend
+	namespaces               map[string]string
+}
+
+// SetRepositoryBindingsReader is a composition-time hook for the server's
+// immutable mapping/CI snapshot. The callback never mutates a published map.
+func (r *Registry) SetRepositoryBindingsReader(read func() map[string]Binding) {
+	r.repositoryBindingsReader = read
+}
+
+func (r *Registry) repositoryBindings() map[string]Binding {
+	if r.repositoryBindingsReader != nil {
+		return r.repositoryBindingsReader()
+	}
+	return r.config.Repositories
 }
 
 // NativeVariablesOnly reports whether every selected CI scope is native.
@@ -66,7 +80,7 @@ func (r *Registry) NativeVariablesOnly() bool {
 	if r.config.Default != "native" {
 		return false
 	}
-	for _, binding := range r.config.Repositories {
+	for _, binding := range r.repositoryBindings() {
 		if binding.Backend != "" && binding.Backend != "native" {
 			return false
 		}
@@ -247,7 +261,7 @@ func (r *Registry) Select(repository string) (Selection, error) {
 	if r == nil {
 		return Selection{Name: "native", Binding: Binding{Backend: "native"}}, nil
 	}
-	binding, exists := r.config.Repositories[repository]
+	binding, exists := r.repositoryBindings()[repository]
 	name := binding.Backend
 	if name == "" {
 		name = r.config.Default

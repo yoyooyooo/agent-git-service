@@ -12,6 +12,7 @@ API origin and, for older Forgejo logs, the typed provider-log bridge described 
 
 | Command | Status / scope |
 | --- | --- |
+| `gh repo create` + `agsx onboarding plan/apply/status` | Native creation remains in gh. On an enabled deployment, the administrator extension initializes or fills missing Forgejo mapping/CI policy, creates and seeds a missing provider, persists and activates both policies, and reads back. Real PR/CI acceptance remains explicit. |
 | `gh repo view`, `gh browse --no-browser` | Supported repository discovery and configured browser origin. |
 | `gh pr list`, `view`, `status`, `diff` | Supported; state filters and merged SHA are covered separately. |
 | `gh pr create`, `edit`, `comment`, `ready` | Supported through native PR owners; isolated official-gh tests include durable readback. |

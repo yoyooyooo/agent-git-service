@@ -382,7 +382,7 @@ func (i *Integration) attributedPush(ctx context.Context, req PushRequest, push 
 			return err
 		}
 		if !forgejoPermissionAtLeastWrite(permission) && permission != "maintain" {
-			mapping, ok := i.cfg.RepoMap[actor.Repo]
+			mapping, ok := i.cfg.repositoryMap()[actor.Repo]
 			if !ok || mapping.Owner != req.Repo.Owner || mapping.Repo != req.Repo.Repo || mapping.Enabled != nil && !*mapping.Enabled {
 				return errors.New("managed SSH requires explicit repository mapping for ACL projection")
 			}

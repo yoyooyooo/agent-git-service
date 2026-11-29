@@ -18,6 +18,7 @@ type onboardingProvider struct {
 	repoReads, driftOnRepoRead int
 	projectionLogin            string
 	replaceOnHook              bool
+	pushDisabled               bool
 }
 
 func (f *onboardingProvider) handler(t *testing.T) http.HandlerFunc {
@@ -63,7 +64,7 @@ func (f *onboardingProvider) handler(t *testing.T) http.HandlerFunc {
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"enable_push": true, "enable_force_push": false})
+				_ = json.NewEncoder(w).Encode(map[string]any{"enable_push": !f.pushDisabled, "enable_force_push": false})
 			case prefix + "/labels":
 				labels := []map[string]string{}
 				for name := range f.labels {
@@ -153,6 +154,21 @@ func onboardingFixture(t *testing.T, f *onboardingProvider) (*RepositoryOnboardi
 	t.Cleanup(server.Close)
 	cfg := Config{Enabled: true, BaseURL: server.URL, Token: "test-operator", PrivateRepos: true, AuthorityPolicyEnabled: true, WebhookURL: "https://primary.example.test/hook", WebhookSecret: "test-hook-secret", IntegrationBot: "ags-bot", RepoMap: map[string]RepoMapping{"source/widget": {Owner: "team", Repo: "widget", BaseBranch: "main", DelegatedMergeMethod: "fast-forward-only"}}}
 	return NewRepositoryOnboarding(cfg, RepositoryOnboardingOptions{}), server
+}
+
+func TestRepositoryOnboardingPreservesDisabledPushPolicy(t *testing.T) {
+	f := &onboardingProvider{repo: &RepositoryOnboardingState{ID: 42, FullName: "team/widget", Private: true, DefaultBranch: "main", Empty: true}, grant: true, protection: true, hook: true, pushDisabled: true}
+	o, _ := onboardingFixture(t, f)
+	for _, label := range authorityWorkflowLabels {
+		f.labels[label] = true
+	}
+	plan, err := o.Plan(context.Background(), "source/widget")
+	if err != nil || plan.ProviderReady || len(plan.Blockers) != 1 || plan.Blockers[0] != "existing_push_policy_requires_operator_review" {
+		t.Fatalf("disabled push falsely ready: %+v %v", plan, err)
+	}
+	if _, err = o.Apply(context.Background(), "source/widget", plan.Fingerprint); err == nil || f.mutations != 0 {
+		t.Fatalf("disabled push policy was changed: %v writes=%d", err, f.mutations)
+	}
 }
 
 func TestRepositoryOnboardingRejectsReplacementAtFinalReadback(t *testing.T) {

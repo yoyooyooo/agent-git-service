@@ -72,6 +72,13 @@ func (c *HTTPClient) configureAttribution(cfg Config) {
 	}
 }
 
+func (c *HTTPClient) attributionRepository(target string) string {
+	if c.attributionRepositoryReader != nil {
+		return c.attributionRepositoryReader(target)
+	}
+	return c.attributionRepos[target]
+}
+
 // Only these user-effect endpoints can use Sudo. Repository provisioning,
 // protection/hooks/authority maintenance and every read remain bot-owned.
 var actorWritePath = regexp.MustCompile(`^/api/v1/repos/([^/]+/[^/]+)/(pulls|issues)(?:/([0-9]+))?(?:/(merge|comments|labels)(?:/[^/]+)?)?$`)
@@ -145,7 +152,7 @@ func (c *HTTPClient) attributedRequest(ctx context.Context, method, path string,
 		actor = attribution.FromContext(ctx)
 	}
 	if actor.Repo == "" {
-		actor.Repo = c.attributionRepos[repo]
+		actor.Repo = c.attributionRepository(repo)
 		ctx = attribution.WithActor(ctx, actor)
 	}
 	// Forgejo accounts and their write ACL are AGS-managed projections. Check
@@ -155,7 +162,7 @@ func (c *HTTPClient) attributedRequest(ctx context.Context, method, path string,
 		if actor.UserID == 0 || c.attribution.Authorize == nil {
 			return ErrAttributionAuthorizationRequired
 		}
-		return c.attribution.Authorize(ctx, actor, c.attributionRepos[repo], op, number)
+		return c.attribution.Authorize(ctx, actor, c.attributionRepository(repo), op, number)
 	}
 	if op != "merge_pr" && (actor.UserID != 0 || actor.Login != "") {
 		if err := authorize(); err != nil {
@@ -220,7 +227,7 @@ func (c *HTTPClient) attributedRequest(ctx context.Context, method, path string,
 		reason = "sudo_404"
 	}
 	granted := false
-	if op != "merge_pr" && (status == http.StatusForbidden || status == http.StatusNotFound) && c.attributionRepos[repo] != "" && actor.UserID != 0 {
+	if op != "merge_pr" && (status == http.StatusForbidden || status == http.StatusNotFound) && c.attributionRepository(repo) != "" && actor.UserID != 0 {
 		// This is permission projection, not an independent Forgejo grant model:
 		// AGS has already admitted this exact operation. Project only write, with
 		// fresh AGS authorization immediately before the provider ACL mutation.
@@ -276,7 +283,7 @@ func (c *HTTPClient) fallbackNote(ctx context.Context, repo, op string, number i
 		return
 	}
 	if actor.UserID != 0 && op != "merge_pr" {
-		if c.attribution.Authorize == nil || c.attribution.Authorize(ctx, actor, c.attributionRepos[repo], op, number) != nil {
+		if c.attribution.Authorize == nil || c.attribution.Authorize(ctx, actor, c.attributionRepository(repo), op, number) != nil {
 			return
 		}
 	}
