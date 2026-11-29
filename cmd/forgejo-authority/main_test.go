@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ngaut/agent-git-service/internal/cibackend"
 	"github.com/ngaut/agent-git-service/internal/integrations"
 )
 
@@ -22,6 +23,26 @@ func TestValidateAuthorityConfigRequiresProjectionDriftTarget(t *testing.T) {
 	}}
 	if err := validateAuthorityConfig(cfg); err != nil {
 		t.Fatalf("expected valid projection target: %v", err)
+	}
+}
+
+func TestOnboardingActionsFollowExactSelectedCI(t *testing.T) {
+	cfg := integrations.Config{
+		Forgejo: integrations.ForgejoConfig{BaseURL: "https://forgejo.example.test", Repos: map[string]integrations.ForgejoRepoConfig{"source/widget": {Owner: "mirror", Repo: "widget"}}},
+		CI:      cibackend.Config{Backends: map[string]cibackend.BackendConfig{"jobs": {Kind: "forgejo", URL: "https://forgejo.example.test/"}}, Repositories: map[string]cibackend.Binding{"source/widget": {Backend: "jobs", Repository: "mirror/widget"}}},
+	}
+	if !onboardingOptions(cfg, "source/widget").RequireActions {
+		t.Fatal("exact Forgejo CI did not require Actions")
+	}
+	binding := cfg.CI.Repositories["source/widget"]
+	binding.Repository = "other/widget"
+	cfg.CI.Repositories["source/widget"] = binding
+	if onboardingOptions(cfg, "source/widget").RequireActions {
+		t.Fatal("unrelated CI repository enabled projection Actions")
+	}
+	delete(cfg.CI.Repositories, "source/widget")
+	if onboardingOptions(cfg, "source/widget").RequireActions {
+		t.Fatal("missing explicit CI binding enabled Actions")
 	}
 }
 
