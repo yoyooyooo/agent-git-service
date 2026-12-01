@@ -159,7 +159,7 @@ func (d *Deps) CI(native http.HandlerFunc, operation string) http.HandlerFunc {
 			}
 			rows := make([]any, 0, len(result.Runs))
 			for _, run := range result.Runs {
-				rows = append(rows, ciRunJSON(run, base))
+				rows = append(rows, ciRunJSON(run, base, q.Get("exclude_pull_requests") == "true"))
 			}
 			if !result.Complete {
 				q.Set("page", strconv.Itoa(page+1))
@@ -196,7 +196,7 @@ func (d *Deps) CI(native http.HandlerFunc, operation string) http.HandlerFunc {
 				return
 			}
 			if operation == "run" {
-				respond.JSON(w, 200, ciRunJSON(run, base))
+				respond.JSON(w, 200, ciRunJSON(run, base, r.URL.Query().Get("exclude_pull_requests") == "true"))
 				return
 			}
 			if operation == "run-jobs" {
@@ -352,11 +352,18 @@ func ciHTTPError(w http.ResponseWriter, err error) {
 	}
 	respond.Error(w, status, service.CIErrorMessage(err))
 }
-func ciRunJSON(v service.CIRun, base string) map[string]any {
+func ciRunJSON(v service.CIRun, base string, excludePullRequests bool) map[string]any {
 	r := v.Run
+	if excludePullRequests {
+		v.PullRequests = nil
+	}
+	pulls := make([]any, 0, len(v.PullRequests))
+	for _, pr := range v.PullRequests {
+		pulls = append(pulls, map[string]any{"id": pr.ID, "number": pr.Number, "url": fmt.Sprintf("%s/pulls/%d", base, pr.Number), "head": map[string]any{"ref": pr.HeadRef, "sha": r.HeadSHA, "repo": map[string]any{"id": pr.HeadRepositoryID}}, "base": map[string]any{"ref": pr.BaseRef, "repo": map[string]any{"id": pr.RepositoryID}}})
+	}
 	return map[string]any{
-		"id": v.ID, "node_id": base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("CIRun:%d", v.ID))), "name": r.Name, "display_title": r.Name, "head_branch": r.Branch, "head_sha": r.HeadSHA, "path": r.Workflow, "run_number": r.Number, "run_attempt": r.Attempt, "event": r.Event, "status": r.Status, "conclusion": nilIfEmpty(r.Conclusion), "workflow_id": v.WorkflowID, "created_at": r.CreatedAt, "updated_at": r.UpdatedAt, "run_started_at": r.StartedAt, "html_url": r.URL,
-		"url": fmt.Sprintf("%s/actions/runs/%d", base, v.ID), "jobs_url": fmt.Sprintf("%s/actions/runs/%d/jobs", base, v.ID), "logs_url": fmt.Sprintf("%s/actions/runs/%d/logs", base, v.ID), "check_suite_id": v.ID, "check_suite_node_id": fmt.Sprintf("CISuite:%d", v.ID), "pull_requests": []any{}, "actor": nil, "triggering_actor": nil, "ags_ci_backend": v.Backend,
+		"id": v.ID, "node_id": base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("CIRun:%d", v.ID))), "name": r.Name, "display_title": r.Name, "head_branch": nilIfEmpty(v.HeadBranch), "head_sha": r.HeadSHA, "path": r.Workflow, "run_number": r.Number, "run_attempt": r.Attempt, "event": r.Event, "status": r.Status, "conclusion": nilIfEmpty(r.Conclusion), "workflow_id": v.WorkflowID, "created_at": r.CreatedAt, "updated_at": r.UpdatedAt, "run_started_at": r.StartedAt, "html_url": r.URL,
+		"url": fmt.Sprintf("%s/actions/runs/%d", base, v.ID), "jobs_url": fmt.Sprintf("%s/actions/runs/%d/jobs", base, v.ID), "logs_url": fmt.Sprintf("%s/actions/runs/%d/logs", base, v.ID), "check_suite_id": v.ID, "check_suite_node_id": fmt.Sprintf("CISuite:%d", v.ID), "pull_requests": pulls, "actor": nil, "triggering_actor": nil, "ags_ci_backend": v.Backend, "ags_ci_provider_ref": r.Branch,
 	}
 }
 func ciJobJSON(v service.CIJob, base string) map[string]any {

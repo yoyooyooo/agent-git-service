@@ -142,6 +142,16 @@ document the relevant contract below in the same change.
 
 Owns typed provider run/job/workflow observations and bounded transport, not their public AGS IDs or permissions. `service` authorizes repository access, selects an explicitly configured backend, maps durable IDs and binds current-head evidence before REST or GraphQL renders it. Git hosting, CI choice and merge authority are independent. Missing provider capabilities or incomplete evidence never trigger a fallback to another backend. See [CI backends](architecture/ci-backends.md) and [official gh operations](operations/official-gh.md).
 
+Provider `Run.Branch` remains a source coordinate. `service` separately resolves
+the source branch and native PR association through repository-, origin- and
+provider-number-scoped projections. Historical runs may retain a native PR
+association after its head changes; that association is not current-head check
+evidence. Public branch filtering observes the bounded union of exact provider
+refs before counting and paging, retaining the existing backend protocol. PR
+events use projection identity before literal branch comparison; non-PR events
+cannot impersonate a PR by naming a branch `#<number>`. REST only serializes this
+resolved view and preserves the provider ref as explicit diagnostic metadata.
+
 ### `router`
 
 Ownership:

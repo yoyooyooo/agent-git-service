@@ -205,6 +205,7 @@ func TestCIChecksForgejoPRProjectionBindsCurrentHead(t *testing.T) {
 	config.Backends["builder"] = selected
 	backend.runs[0].Branch = "#42"
 	backend.runs[0].PullRequests = []int{42}
+	backend.runs[0].Event = "pull_request"
 	backend.jobs[0].Name = "check-linux"
 	required := []string{"check-linux"}
 	binding := config.Repositories[repo.FullName]
