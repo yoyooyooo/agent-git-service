@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/ngaut/agent-git-service/internal/cibackend"
@@ -20,10 +18,12 @@ import (
 const CIExternalIDBase uint64 = 1 << 52
 
 type CIRun struct {
-	ID         uint64
-	WorkflowID uint64
-	Run        cibackend.Run
-	Backend    string
+	ID           uint64
+	WorkflowID   uint64
+	Run          cibackend.Run
+	Backend      string
+	HeadBranch   string
+	PullRequests []CIRunPullRequest
 }
 type CIJob struct {
 	ID          uint64
@@ -96,6 +96,14 @@ func (s *Service) resolveCI(ctx context.Context, repo db.Repository, sel cibacke
 	return row, nil
 }
 func (s *Service) ciRun(ctx context.Context, repo db.Repository, sel cibackend.Selection, run cibackend.Run) (CIRun, error) {
+	return s.ciRunWithAttribution(ctx, repo, sel, run, nil)
+}
+
+func (s *Service) ciRunWithAttribution(ctx context.Context, repo db.Repository, sel cibackend.Selection, run cibackend.Run, attributions map[int]ciRunNativeAttribution) (CIRun, error) {
+	attribution, e := s.ciRunAttribution(ctx, repo, sel, run, attributions)
+	if e != nil {
+		return CIRun{}, e
+	}
 	id, e := s.mapCI(ctx, repo, sel, "run", run.Key, "")
 	if e != nil {
 		return CIRun{}, e
@@ -104,7 +112,7 @@ func (s *Service) ciRun(ctx context.Context, repo db.Repository, sel cibackend.S
 	if e != nil {
 		return CIRun{}, e
 	}
-	return CIRun{ID: id, WorkflowID: workflow, Run: run, Backend: sel.Name}, nil
+	return CIRun{ID: id, WorkflowID: workflow, Run: run, Backend: sel.Name, HeadBranch: attribution.HeadBranch, PullRequests: attribution.PullRequests}, nil
 }
 func (s *Service) CIRuns(ctx context.Context, repository string, query cibackend.Query) (CIRuns, error) {
 	repo, sel, e := s.ciScope(ctx, repository)
@@ -125,19 +133,32 @@ func (s *Service) CIRuns(ctx context.Context, repository string, query cibackend
 		}
 		query.Workflow = m.ExternalID
 	}
-	found, e := sel.Backend.Runs(ctx, sel.Binding.Repository, query)
+	var found cibackend.Runs
+	attributions := map[int]ciRunNativeAttribution{}
+	if sel.Kind == "forgejo" && query.Branch != "" {
+		found, e = s.forgejoBranchRuns(ctx, repo, sel, query, attributions)
+	} else {
+		found, e = sel.Backend.Runs(ctx, sel.Binding.Repository, query)
+	}
 	if e != nil {
 		return CIRuns{}, ciError(e)
 	}
 	out := CIRuns{Runs: []CIRun{}, Total: found.Total, Complete: found.Complete, Backend: sel.Name}
 	for _, run := range found.Items {
 		// Do not rely on a provider actually honoring its query parameters.
-		if !cibackend.MatchesRunQuery(run, query) {
+		providerQuery := query
+		if sel.Kind == "forgejo" {
+			providerQuery.Branch = ""
+		}
+		if !cibackend.MatchesRunQuery(run, providerQuery) {
 			continue
 		}
-		r, e := s.ciRun(ctx, repo, sel, run)
+		r, e := s.ciRunWithAttribution(ctx, repo, sel, run, attributions)
 		if e != nil {
 			return CIRuns{}, e
+		}
+		if sel.Kind == "forgejo" && query.Branch != "" && r.HeadBranch != query.Branch {
+			return CIRuns{}, fmt.Errorf("%w: CI branch attribution changed during observation", cibackend.ErrUnavailable)
 		}
 		out.Runs = append(out.Runs, r)
 	}
@@ -412,11 +433,12 @@ func (s *Service) readCIChecks(ctx context.Context, pr db.PullRequest, matchBran
 			if run.HeadSHA != pr.HeadSHA {
 				continue
 			}
-			if matchBranch && run.Branch != pr.HeadRef {
+			providerNumber, providerPR := ciRunAttributionPR(run)
+			if matchBranch && sel.Kind == "forgejo" && providerPR {
 				// Forgejo may label PR runs #<provider-number>; use a durable projection,
-				// never the AGS PR number or a guessed branch name.
+				// even when that label is also a real Git branch name.
 				var projection db.PullRequestProjection
-				if sel.Kind != "forgejo" {
+				if providerNumber == 0 {
 					continue
 				}
 				e := s.DBForCtx(ctx).Where("pull_request_id = ? AND repository_id = ? AND provider = ? AND external_repo = ?", pr.ID, repo.ID, "forgejo", sel.Binding.Repository).First(&projection).Error
@@ -426,20 +448,12 @@ func (s *Service) readCIChecks(ctx context.Context, pr db.PullRequest, matchBran
 					}
 					return out, e
 				}
-				origin, parseErr := url.Parse(sel.Origin)
-				projected, projectedErr := url.Parse(projection.ExternalURL)
-				if parseErr != nil || projectedErr != nil || origin.Scheme != projected.Scheme || !strings.EqualFold(origin.Host, projected.Host) || projection.LastSyncedSHA != pr.HeadSHA {
+				projection.PullRequest = pr
+				if !ciProjectionSourceMatches(sel, projection) || ciProjectionBranch(projection, repo) != pr.HeadRef || projection.LastSyncedSHA != pr.HeadSHA || projection.ExternalNumber != providerNumber {
 					continue
 				}
-				matched := run.Branch == fmt.Sprintf("#%d", projection.ExternalNumber)
-				for _, n := range run.PullRequests {
-					if n == projection.ExternalNumber {
-						matched = true
-					}
-				}
-				if !matched {
-					continue
-				}
+			} else if matchBranch && run.Branch != pr.HeadRef {
+				continue
 			}
 			previous, ok := newest[run.Workflow]
 			if !ok || preferObservedCIRun(run, previous) {

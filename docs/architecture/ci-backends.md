@@ -106,6 +106,41 @@ gh run view https://build.example.test/ci/service/actions/runs/9 \
 
 ### Run filtering and pagination
 
+Forgejo run responses expose the real source branch as `head_branch`. For a PR
+run, the service resolves the provider's `#<number>` ref through the native PR
+projection, scoped to the AGS repository, selected provider origin and base
+path, external repository and exact provider PR number. `pull_requests` contains
+the associated AGS PR identity and AGS API URL; provider PR numbers never become
+native PR numbers. `ags_ci_provider_ref` retains the original provider ref for
+diagnosis and exact log/check binding. Run IDs and `head_sha` do not change.
+`exclude_pull_requests=true` omits the association list without changing branch
+normalization, for both list and detail reads.
+
+Closed PRs and runs before a force push retain their exact projection association.
+An association's `head.sha` is that run's commit, not the PR's new head. The API
+does not invent a historical base commit. Missing mappings, foreign origins,
+different provider base paths and inconsistent source branches leave PR-run
+`head_branch` null and `pull_requests` empty; database failures remain errors.
+A PR event whose only ref is a commit SHA has no exact PR locator and stays
+unattributed. Shared SHAs and branch names never supply a guessed PR association.
+A real push branch named `#42` remains that literal branch and does not acquire
+PR #42's identity. These display associations do not grant merge authority.
+
+The public `branch` filter accepts the real source branch. The service expands
+it to that branch and the exact provider refs from all of its verified PR
+projections, including closed PRs. It uses the existing single-ref backend
+queries, so no new log-bridge protocol is required. Runs are classified by event
+and resolved branch before counting, sorting and slicing the requested page.
+This separates a literal `#42` branch from the provider PR ref with the same
+display text, and keeps `total_count` and continuation links accurate.
+Expanded observation has a 20-second deadline and a total budget of 100 backend
+pages of at most 100 rows each. Too many projections, changed inventories,
+duplicate identities or an exhausted budget return an error, never a partial
+page or a false zero count. Projection lookups are cached only within that
+request. Ordinary branches without PR projections keep the indexed single-page
+path. The legacy public-API fallback still has its own bounded inventory cost
+described below; exact commit filters reduce that work.
+
 Commit `check-runs` responses paginate the completed check inventory for both
 native and selected external CI. `total_count` remains the full count on every
 page; `check_runs` contains only that page and is `[]` beyond the last page.
@@ -354,13 +389,14 @@ compressed size. HTTP work is time-bounded and mutation requests are never retri
 
 ## Reading provider logs with official gh
 
-Use the AGS checkout's ordinary GitHub CLI configuration. For PR runs, selecting
-by the exact reviewed head avoids confusing a provider's `#PR` display branch
-with the source branch:
+Use the AGS checkout's ordinary GitHub CLI configuration. For PR runs, select the
+exact reviewed head and source branch, then use the returned AGS run ID. Provider
+refs remain available as explicit diagnostic metadata:
 
 ```bash
 HEAD_SHA="$(gh pr view "$PR" --json headRefOid --jq .headRefOid)"
-gh run list --commit "$HEAD_SHA" --limit 20 \
+HEAD_BRANCH="$(gh pr view "$PR" --json headRefName --jq .headRefName)"
+gh run list --branch "$HEAD_BRANCH" --commit "$HEAD_SHA" --limit 20 \
   --json databaseId,number,headSha,status,conclusion
 # RUN_ID is databaseId from the preceding AGS response, not the provider's
 # display run number or global database ID. Select the intended attempt.
@@ -398,7 +434,12 @@ The mapping is small metadata, not a log cache, and is deleted with its reposito
 GraphQL checks select current PR head only and do not reuse a previous successful
 attempt to hide a newer failure. Provider PR branches require a durable exact
 projection with matching origin/repository/head; AGS PR numbers are never guessed
-as provider PR numbers. The same job name in two workflow files is two checks, identified by workflow file plus job name. A repeated name inside one workflow, malformed statuses, cross-run jobs,
+as provider PR numbers. Event classification precedes branch matching: a PR event
+must satisfy the exact projection even if its `#<number>` label equals a literal
+Git branch name. A push or workflow dispatch must match the actual PR head branch
+and cannot borrow a provider PR label. The same job name in two workflow files is
+two checks, identified by workflow file plus job name. A repeated name inside one
+workflow, malformed statuses, cross-run jobs,
 outages and incomplete pagination are errors, not empty success.
 
 `HEAD /repos/...` preserves GET visibility for stock gh discovery. No-CI PRs still
