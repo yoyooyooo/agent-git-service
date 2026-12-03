@@ -1,6 +1,7 @@
 package githubintegration
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -244,6 +245,51 @@ func LoadTokenFile(cfg Config) (Config, error) {
 // MirrorBranchEnabled reports whether a branch should be mirrored to GitHub on AGS push.
 func (c Config) MirrorBranchEnabled(branch string) bool {
 	return branchAllowed(branch, c.MirrorBranchIncludes, c.MirrorBranchExcludes)
+}
+
+// MirrorBranchEnabled reports whether this integration mirrors a branch.
+func (i *Integration) MirrorBranchEnabled(branch string) bool {
+	if i == nil || i.ready() != nil {
+		return false
+	}
+	return i.cfg.MirrorBranchEnabled(branch)
+}
+
+// RemoteHeads lists live refs/heads/* on the configured GitHub remote for repoFullName.
+func (i *Integration) RemoteHeads(ctx context.Context, repoFullName, repoPath string) (map[string]string, bool, error) {
+	if err := i.ready(); err != nil {
+		if err == errIntegrationDisabled {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if strings.TrimSpace(repoPath) == "" {
+		return nil, false, fmt.Errorf("github integration: repo path is required")
+	}
+	mapping, ok := i.cfg.targetFor(repoFullName)
+	if !ok {
+		return nil, false, nil
+	}
+	remoteURL, err := i.cfg.authenticatedRemoteURL(mapping)
+	if err != nil {
+		return nil, false, err
+	}
+	out, err := gittransport.Run(ctx, remoteURL, i.cfg.Token, "-C", repoPath, "ls-remote", "--heads", remoteURL)
+	if err != nil {
+		return nil, true, fmt.Errorf("github integration: ls-remote: %w", err)
+	}
+	refs := map[string]string{}
+	scanner := bufio.NewScanner(strings.NewReader(string(out)))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) >= 2 {
+			refs[fields[1]] = fields[0]
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, true, err
+	}
+	return refs, true, nil
 }
 
 // ShadowPullRequestEnabled applies the same mirror branch policy used for refs.

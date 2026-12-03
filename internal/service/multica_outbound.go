@@ -10,6 +10,9 @@ func (s *Service) NotifyMulticaIncident(ctx context.Context, note MulticaInciden
 	if s == nil || s.OutboundDispatcher == nil || len(s.OutboundEventTargets[OutboundEventMulticaIncident]) == 0 {
 		return nil
 	}
+	if !s.OutboundEventRepoAllowed(OutboundEventMulticaIncident, note.RepoFullName) {
+		return nil
+	}
 	for _, target := range s.OutboundEventTargets[OutboundEventMulticaIncident] {
 		key := firstNonEmptyOutboundString(note.AggregateKey, note.TaskID, note.FailureReason)
 		intent := OutboundDeliveryIntent{

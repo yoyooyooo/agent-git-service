@@ -38,6 +38,9 @@ func (s *Service) scanConfiguredForgejoProjectionDrift(ctx context.Context, limi
 	}
 	recorded := 0
 	var errs []error
+	if err := s.resolveDisabledForgejoProjectionStates(ctx, time.Now().UTC()); err != nil {
+		errs = append(errs, err)
+	}
 	for _, repoFullName := range repos {
 		n, err := s.scanForgejoRepoDrift(ctx, repoFullName, fullAudit)
 		recorded += n
@@ -89,10 +92,10 @@ func (s *Service) scanForgejoRepoDrift(ctx context.Context, repoFullName string,
 		if ref == "refs/heads/" {
 			continue
 		}
-		presentRefs[ref] = struct{}{}
 		if !s.ForgejoIntegration.MirrorBranchEnabled(branchName) {
 			continue
 		}
+		presentRefs[ref] = struct{}{}
 		seen[ref] = struct{}{}
 		forgejoSHA := forgejoRefs[ref]
 		if forgejoSHA == branch.SHA {
@@ -130,7 +133,10 @@ func (s *Service) scanForgejoRepoDrift(ctx context.Context, repoFullName string,
 		recorded++
 	}
 	for ref := range forgejoRefs {
-		presentRefs[ref] = struct{}{}
+		branch := strings.TrimPrefix(ref, "refs/heads/")
+		if s.ForgejoIntegration.MirrorBranchEnabled(branch) {
+			presentRefs[ref] = struct{}{}
+		}
 	}
 	for ref, forgejoSHA := range forgejoRefs {
 		if _, ok := seen[ref]; ok {
@@ -249,6 +255,142 @@ func lsRemoteHeads(ctx context.Context, repoPath, remoteURL string) (map[string]
 		}
 	}
 	return refs, scanner.Err()
+}
+
+// resolveDisabledForgejoProjectionStates resolves active Forgejo drift rows whose
+// repository mapping was disabled/removed or whose branch was excluded by mirror policy.
+func (s *Service) resolveDisabledForgejoProjectionStates(ctx context.Context, resolvedAt time.Time) error {
+	if s == nil || s.ForgejoIntegration == nil {
+		return nil
+	}
+	var states []db.ProjectionRefState
+	if err := s.DBForCtx(ctx).
+		Where("provider = ? AND status = ?", ProjectionProviderForgejo, ProjectionStatusActive).
+		Find(&states).Error; err != nil {
+		return err
+	}
+	for _, state := range states {
+		if s.isProjectionRefSubjectEnabled(ProjectionProviderForgejo, state.RepoFullName, state.Ref) {
+			continue
+		}
+		if err := s.ResolveProjectionRefState(ctx, state.RepoFullName, ProjectionProviderForgejo, state.Ref, "", "", resolvedAt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ScanMirrorProjectionDrift reconciles active GitLab and GitHub branch drift rows
+// against live AGS and remote heads, resolving excluded, both-deleted, or converged refs.
+func (s *Service) ScanMirrorProjectionDrift(ctx context.Context, limit int) (int, error) {
+	if s == nil || (s.GitLabIntegration == nil && s.GitHubIntegration == nil && s.ForgejoIntegration == nil) {
+		return 0, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	var states []db.ProjectionRefState
+	if err := s.DBForCtx(ctx).
+		Where("status = ? AND provider IN ?", ProjectionStatusActive, []string{ProjectionProviderGitLab, ProjectionProviderGitHub}).
+		Order("last_seen_at asc, id asc").
+		Limit(limit * 4).
+		Find(&states).Error; err != nil {
+		return 0, err
+	}
+	if len(states) == 0 {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	resolved := 0
+	type groupKey struct {
+		provider string
+		repo     string
+	}
+	grouped := map[groupKey][]db.ProjectionRefState{}
+	var groupOrder []groupKey
+	var errs []error
+	for _, state := range states {
+		if !s.isProjectionRefSubjectEnabled(state.Provider, state.RepoFullName, state.Ref) {
+			if err := s.ResolveProjectionRefState(ctx, state.RepoFullName, state.Provider, state.Ref, "", "", now); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			resolved++
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimSpace(state.Ref), "refs/heads/") {
+			continue
+		}
+		key := groupKey{provider: strings.ToLower(strings.TrimSpace(state.Provider)), repo: strings.TrimSpace(state.RepoFullName)}
+		if _, exists := grouped[key]; !exists {
+			groupOrder = append(groupOrder, key)
+		}
+		grouped[key] = append(grouped[key], state)
+	}
+	if s.Git == nil {
+		return resolved, joinServiceErrors(errs)
+	}
+	scannedGroups := 0
+	for _, key := range groupOrder {
+		if scannedGroups >= limit {
+			break
+		}
+		scannedGroups++
+		repoPath, err := s.Git.GetRepoPath(ctx, key.repo)
+		if err != nil {
+			for _, state := range grouped[key] {
+				if rErr := s.ResolveProjectionRefState(ctx, key.repo, key.provider, state.Ref, "", "", now); rErr != nil {
+					errs = append(errs, rErr)
+				} else {
+					resolved++
+				}
+			}
+			continue
+		}
+		agsBranches, err := s.Git.ListBranches(ctx, key.repo)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list AGS branches for %s mirror scan (%s): %w", key.provider, key.repo, err))
+			continue
+		}
+		agsHeads := make(map[string]string, len(agsBranches))
+		for _, b := range agsBranches {
+			if name := strings.TrimSpace(b.Name); name != "" {
+				agsHeads["refs/heads/"+name] = strings.TrimSpace(b.SHA)
+			}
+		}
+		var remoteHeads map[string]string
+		var handled bool
+		switch key.provider {
+		case ProjectionProviderGitLab:
+			if s.GitLabIntegration != nil {
+				remoteHeads, handled, err = s.GitLabIntegration.RemoteHeads(ctx, key.repo, repoPath)
+			}
+		case ProjectionProviderGitHub:
+			if s.GitHubIntegration != nil {
+				remoteHeads, handled, err = s.GitHubIntegration.RemoteHeads(ctx, key.repo, repoPath)
+			}
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !handled {
+			continue
+		}
+		for _, state := range grouped[key] {
+			ref := strings.TrimSpace(state.Ref)
+			agsSHA := agsHeads[ref]
+			extSHA := strings.TrimSpace(remoteHeads[ref])
+			if (agsSHA == "" && extSHA == "") || (agsSHA != "" && strings.EqualFold(agsSHA, extSHA)) {
+				if rErr := s.ResolveProjectionRefState(ctx, key.repo, key.provider, ref, agsSHA, extSHA, now); rErr != nil {
+					errs = append(errs, rErr)
+				} else {
+					resolved++
+				}
+			}
+		}
+	}
+	return resolved, joinServiceErrors(errs)
 }
 
 func joinServiceErrors(errs []error) error {

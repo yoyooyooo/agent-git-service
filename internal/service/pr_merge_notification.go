@@ -81,6 +81,9 @@ func (s *Service) sendPullRequestMergedNotification(ctx context.Context, note Pu
 }
 
 func (s *Service) sendPullRequestMergedOutbound(ctx context.Context, note PullRequestMergedNotification) {
+	if !s.OutboundEventRepoAllowed(OutboundEventPullRequestMerged, note.RepoFullName) {
+		return
+	}
 	for _, target := range s.OutboundEventTargets[OutboundEventPullRequestMerged] {
 		target.Name = strings.TrimSpace(target.Name)
 		target.Type = strings.TrimSpace(strings.ToLower(target.Type))

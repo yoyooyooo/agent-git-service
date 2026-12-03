@@ -341,6 +341,9 @@ outbound:
     projection_drift:
       enabled: true
       targets: [frontend_ci_debug]
+      # Optional owner/repository allowlist (e.g. ["ux/*"]); keeps readiness and
+      # repository onboarding active while scoping outbound notifications.
+      repos: ["ux/*"]
     multica_incident:
       enabled: true
       targets: [frontend_ci_debug]
@@ -679,10 +682,13 @@ Multica issue identity is workspace-scoped. Prefer PR markers and CLI arguments 
 - Retryable Feishu failures enter `retry_wait`; exhausted failures enter `dead_letter`. Missing target or dispatcher configuration is returned as an explicit alerting outcome while the durable drift remains recorded.
 - Persisted summaries and payload URLs are sanitized before insert; authenticated URLs, tokens, webhook secrets, and query credentials must not be stored.
 - Enabled `outbound.events.projection_drift` also supports compact fallback alerts from the periodic watcher. Legacy `notifications.events.projection_drift` is accepted during migration.
+- Optional `outbound.events.<event>.repos` (for example `["ux/*"]` or `["team-a/service-one"]`) scopes outbound Feishu notifications to matching repositories without disabling durable drift persistence, `/readyz`, or `forgejo.repository_onboarding_enabled`.
+- Outbound delivery garbage collection retains at most one current delivered idempotency record per still-`active` projection-drift generation until that drift resolves or advances generation, preventing 14-day duplicate alert resurrection while keeping storage bounded.
+- Periodic watcher reconciliation also checks active GitLab and GitHub branch drift rows against mirror policy and live heads, resolving excluded, both-deleted, or already-converged shadow branches automatically.
 - `notify.grace_period` is the persistence confirmation window for watcher-discovered candidates, and `notify.throttle_window` limits repeats after an active alert is enqueued. Candidates that converge before the grace period never produce a Feishu message, including a standalone `resolved` message. Required action failures are already exact operation failures and do not wait for the polling interval.
 - The watcher detects and records drift; it never rewrites provider refs. The former `repair.auto` / `safe_repairs` keys had no execution path and are removed from the supported schema. Old YAML keys are ignored for compatibility, not interpreted as repair authorization.
 - If a Forgejo-merged PR source branch has already been deleted on Forgejo but still exists on AGS, the scanner records `source_branch_cleanup_pending`. This is not a request to restore Forgejo. Delete the stale AGS source branch or let the signed Forgejo `delete` webhook clean it up.
-- Historical loss may be suppressed only by an audited disposition: label the Forgejo PR `ags/integrity-superseded` and include `[AGS-INTEGRITY-SUPERSEDED]` (legacy `Merge-Integrity-Superseded-By:` is also accepted) in its body. A label or body marker alone is insufficient. For a mapped lifecycle mismatch, this suppression is accepted only when the AGS PR is already closed and unmerged; it cannot hide an open AGS PR.
+- Historical loss or closed-PR merge-commit mismatch may be suppressed only by an audited disposition: label the closed PR `ags/integrity-superseded` and include `[AGS-INTEGRITY-SUPERSEDED]` (legacy `Merge-Integrity-Superseded-By:` is also accepted) in its body on the closed AGS/Forgejo PRs. A label or body marker alone is insufficient, and an open AGS PR can never be suppressed.
 
 Alerts are generated from structured projection state, not journal scraping. The expected operator loop is:
 

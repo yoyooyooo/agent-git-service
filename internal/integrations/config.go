@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 	"syscall"
@@ -315,6 +316,7 @@ type NotificationTargetConfig struct {
 type NotificationEventConfig struct {
 	Enabled        bool     `yaml:"enabled"`
 	Targets        []string `yaml:"targets"`
+	Repos          []string `yaml:"repos"`
 	ThrottleWindow string   `yaml:"throttle_window"`
 }
 
@@ -349,6 +351,7 @@ type OutboundTargetConfig struct {
 type OutboundEventConfig struct {
 	Enabled        bool     `yaml:"enabled"`
 	Targets        []string `yaml:"targets"`
+	Repos          []string `yaml:"repos"`
 	ThrottleWindow string   `yaml:"throttle_window"`
 }
 
@@ -364,13 +367,13 @@ func (c Config) ResolveOutboundEventTargets(eventName string) (OutboundEventConf
 	}
 	legacyEvent, legacyTargets, legacyOK, legacyErr := c.Notifications.ResolveEventTargets(eventName)
 	if legacyErr != nil || !legacyOK {
-		return OutboundEventConfig{Enabled: legacyEvent.Enabled, Targets: legacyEvent.Targets, ThrottleWindow: legacyEvent.ThrottleWindow}, nil, legacyOK, legacyErr
+		return OutboundEventConfig{Enabled: legacyEvent.Enabled, Targets: legacyEvent.Targets, Repos: legacyEvent.Repos, ThrottleWindow: legacyEvent.ThrottleWindow}, nil, legacyOK, legacyErr
 	}
 	converted := make([]ResolvedOutboundTarget, 0, len(legacyTargets))
 	for _, target := range legacyTargets {
 		converted = append(converted, ResolvedOutboundTarget{ID: target.ID, Target: outboundTargetFromNotification(target.Target)})
 	}
-	return OutboundEventConfig{Enabled: legacyEvent.Enabled, Targets: legacyEvent.Targets, ThrottleWindow: legacyEvent.ThrottleWindow}, converted, true, nil
+	return OutboundEventConfig{Enabled: legacyEvent.Enabled, Targets: legacyEvent.Targets, Repos: legacyEvent.Repos, ThrottleWindow: legacyEvent.ThrottleWindow}, converted, true, nil
 }
 
 func hasOutboundEventConfig(c OutboundConfig) bool {
@@ -395,6 +398,13 @@ func (c OutboundConfig) ResolveEventTargets(eventName string) (OutboundEventConf
 		return OutboundEventConfig{}, nil, false, fmt.Errorf("event name is empty")
 	}
 	event, ok := c.Events[eventName]
+	if ok && len(event.Repos) > 0 {
+		repos, err := NormalizeOutboundRepoPatterns(fmt.Sprintf("outbound.events.%s.repos", eventName), event.Repos)
+		if err != nil {
+			return event, nil, false, err
+		}
+		event.Repos = repos
+	}
 	if !ok || !event.Enabled {
 		return event, nil, false, nil
 	}
@@ -432,6 +442,13 @@ func (c NotificationsConfig) ResolveEventTargets(eventName string) (Notification
 		return NotificationEventConfig{}, nil, false, fmt.Errorf("event name is empty")
 	}
 	event, ok := c.Events[eventName]
+	if ok && len(event.Repos) > 0 {
+		repos, err := NormalizeOutboundRepoPatterns(fmt.Sprintf("notifications.events.%s.repos", eventName), event.Repos)
+		if err != nil {
+			return event, nil, false, err
+		}
+		event.Repos = repos
+	}
 	if !ok || !event.Enabled {
 		return event, nil, false, nil
 	}
@@ -508,6 +525,60 @@ func (w MulticaWorkspaceRef) toProjectionWorkspace(defaultWorkspace string) mult
 		WorkspaceID: w.WorkspaceID,
 		Profile:     w.Profile,
 	}
+}
+
+func NormalizeOutboundRepoPatterns(field string, patterns []string) ([]string, error) {
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	normalized := make([]string, 0, len(patterns))
+	seen := make(map[string]struct{}, len(patterns))
+	for _, raw := range patterns {
+		clean := strings.ToLower(strings.TrimSpace(raw))
+		if clean == "" || strings.ContainsAny(clean, "\\\t\r\n ") || strings.Contains(clean, "..") {
+			return nil, fmt.Errorf("invalid %s pattern %q", field, raw)
+		}
+		if clean != "*" {
+			owner, repo, ok := strings.Cut(clean, "/")
+			if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+				return nil, fmt.Errorf("invalid %s pattern %q: expected owner/repo or owner/*", field, raw)
+			}
+		}
+		if _, err := path.Match(clean, "example-owner/demo"); err != nil {
+			return nil, fmt.Errorf("invalid %s pattern %q: %w", field, raw, err)
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		normalized = append(normalized, clean)
+	}
+	return normalized, nil
+}
+
+// MatchOutboundRepoPatterns reports whether repoFullName matches the configured
+// outbound event allowlist. An empty allowlist admits all repositories.
+func MatchOutboundRepoPatterns(patterns []string, repoFullName string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	candidate := strings.ToLower(strings.TrimSpace(repoFullName))
+	if candidate == "" {
+		return false
+	}
+	for _, raw := range patterns {
+		pattern := strings.ToLower(strings.TrimSpace(raw))
+		if pattern == "" {
+			continue
+		}
+		if pattern == "*" {
+			return true
+		}
+		if matched, err := path.Match(pattern, candidate); err == nil && matched {
+			return true
+		}
+	}
+	return false
 }
 
 func validDelegatedMergeMethod(method string) bool {
@@ -704,6 +775,22 @@ func parseFile(data []byte) (Config, error) {
 		if method := strings.TrimSpace(mapping.DelegatedMergeMethod); method != "" && !validDelegatedMergeMethod(method) {
 			return Config{}, fmt.Errorf("forgejo repository %q delegated_merge_method is invalid", repo)
 		}
+	}
+	for eventName, eventCfg := range cfg.Outbound.Events {
+		repos, err := NormalizeOutboundRepoPatterns(fmt.Sprintf("outbound.events.%s.repos", strings.TrimSpace(eventName)), eventCfg.Repos)
+		if err != nil {
+			return Config{}, err
+		}
+		eventCfg.Repos = repos
+		cfg.Outbound.Events[eventName] = eventCfg
+	}
+	for eventName, eventCfg := range cfg.Notifications.Events {
+		repos, err := NormalizeOutboundRepoPatterns(fmt.Sprintf("notifications.events.%s.repos", strings.TrimSpace(eventName)), eventCfg.Repos)
+		if err != nil {
+			return Config{}, err
+		}
+		eventCfg.Repos = repos
+		cfg.Notifications.Events[eventName] = eventCfg
 	}
 	executionContext, err := executioncontext.NormalizeConfig(cfg.ExecutionContext)
 	if err != nil {

@@ -590,7 +590,18 @@ func (f *fakePullRequestListClient) EnsurePullRequest(ctx context.Context, in fo
 	return forgejointegration.PullRequestResult{}, nil
 }
 func (f *fakePullRequestListClient) UpdatePullRequestState(ctx context.Context, owner, repo string, number int, state string) (forgejointegration.PullRequestResult, error) {
-	return forgejointegration.PullRequestResult{}, nil
+	if f.exactRows != nil {
+		if row, ok := f.exactRows[number]; ok {
+			row.State = state
+			f.exactRows[number] = row
+		}
+	}
+	for i := range f.rows {
+		if f.rows[i].Number == number {
+			f.rows[i].State = state
+		}
+	}
+	return forgejointegration.PullRequestResult{Number: number}, nil
 }
 func (f *fakePullRequestListClient) ListPullRequests(ctx context.Context, owner, repo, state string) ([]forgejointegration.PullRequestSnapshot, error) {
 	f.states = append(f.states, state)

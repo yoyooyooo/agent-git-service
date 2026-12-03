@@ -167,3 +167,35 @@ func TestReconcileRoundsIncludeBoundedGitHubPRStateButPollDoesNot(t *testing.T) 
 		t.Fatalf("calls=%d limit=%d", source.calls, source.limit)
 	}
 }
+
+type mirrorScanSource struct {
+	fakeSource
+	mirrorScans int
+	limit       int
+}
+
+func (s *mirrorScanSource) ScanMirrorProjectionDrift(_ context.Context, limit int) (int, error) {
+	s.mirrorScans++
+	s.limit = limit
+	return 2, nil
+}
+
+func TestReconcileRoundsIncludeMirrorDriftScanButPollDoesNot(t *testing.T) {
+	source := &mirrorScanSource{}
+	watcher := New(Config{Enabled: true, Limit: 9}, source, &fakeNotifier{})
+	if _, err := watcher.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if source.mirrorScans != 0 {
+		t.Fatalf("PollOnce performed mirror scan I/O: %d", source.mirrorScans)
+	}
+	if _, err := watcher.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := watcher.AuditOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if source.mirrorScans != 2 || source.limit != 9 {
+		t.Fatalf("mirrorScans=%d limit=%d", source.mirrorScans, source.limit)
+	}
+}

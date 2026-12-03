@@ -288,7 +288,7 @@ func initServiceDeps(cfg config.Config, database *gorm.DB, store *gitstore.Store
 	if err != nil {
 		return deps, fmt.Errorf("pull request merge notifier: %w", err)
 	}
-	outboundDispatcher, outboundEventTargets, err := initOutboundDelivery(cfg)
+	outboundDispatcher, outboundEventTargets, outboundEventRepos, err := initOutboundDelivery(cfg)
 	if err != nil {
 		return deps, fmt.Errorf("outbound delivery: %w", err)
 	}
@@ -333,6 +333,7 @@ func initServiceDeps(cfg config.Config, database *gorm.DB, store *gitstore.Store
 		PullRequestMergeNotifier:           pullRequestMergeNotifier,
 		OutboundDispatcher:                 outboundDispatcher,
 		OutboundEventTargets:               outboundEventTargets,
+		OutboundEventRepos:                 outboundEventRepos,
 		AccessGrantRequireCI:               accessGrantRequireCI,
 		WorkflowExecEnabled:                cfg.EnableWorkflowExec,
 		WorkflowExecImage:                  cfg.WorkflowExecImage,
@@ -820,7 +821,7 @@ func feishuWebhookConfigsForEvent(fileCfg integrations.Config, eventName string)
 	if err != nil {
 		return integrations.NotificationEventConfig{}, nil, false, fmt.Errorf("outbound.events.%s: %w", eventName, err)
 	}
-	legacyEvent := integrations.NotificationEventConfig{Enabled: eventCfg.Enabled, Targets: eventCfg.Targets, ThrottleWindow: eventCfg.ThrottleWindow}
+	legacyEvent := integrations.NotificationEventConfig{Enabled: eventCfg.Enabled, Targets: eventCfg.Targets, Repos: eventCfg.Repos, ThrottleWindow: eventCfg.ThrottleWindow}
 	if !ok {
 		return legacyEvent, nil, false, nil
 	}
@@ -877,14 +878,14 @@ func outboundWebhookConfigsForEvent(fileCfg integrations.Config, eventName strin
 	return eventCfg, feishuConfigs, outboundTargets, true, nil
 }
 
-func initOutboundDelivery(cfg config.Config) (service.OutboundDispatcher, map[string][]service.OutboundTarget, error) {
+func initOutboundDelivery(cfg config.Config) (service.OutboundDispatcher, map[string][]service.OutboundTarget, map[string][]string, error) {
 	if cfg.IntegrationsConfigFile == "" {
 		slog.Info("outbound delivery disabled", "reason", "integrations config not configured")
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	fileCfg, err := integrations.LoadFile(cfg.IntegrationsConfigFile)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	events := map[string]string{
 		integrations.OutboundEventPullRequestMerged: service.OutboundEventPullRequestMerged,
@@ -893,22 +894,26 @@ func initOutboundDelivery(cfg config.Config) (service.OutboundDispatcher, map[st
 	}
 	allFeishuTargets := map[string]notifications.FeishuWebhookConfig{}
 	outboundEventTargets := map[string][]service.OutboundTarget{}
+	outboundEventRepos := map[string][]string{}
 	for integrationEvent, serviceEvent := range events {
-		_, feishuTargets, outboundTargets, ok, err := outboundWebhookConfigsForEvent(fileCfg, integrationEvent)
+		eventCfg, feishuTargets, outboundTargets, ok, err := outboundWebhookConfigsForEvent(fileCfg, integrationEvent)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if !ok {
 			continue
 		}
 		outboundEventTargets[serviceEvent] = outboundTargets
+		if len(eventCfg.Repos) > 0 {
+			outboundEventRepos[serviceEvent] = append([]string(nil), eventCfg.Repos...)
+		}
 		for _, target := range feishuTargets {
 			allFeishuTargets[target.ID] = target
 		}
 	}
 	if len(outboundEventTargets) == 0 && !fileCfg.Multica.ExternalPRDelivery.Enabled {
 		slog.Info("outbound delivery disabled", "reason", "outbound event routes not configured")
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	dispatchers := map[string]service.OutboundDispatcher{}
 	feishuTargets := make([]notifications.FeishuWebhookConfig, 0, len(allFeishuTargets))
@@ -918,14 +923,14 @@ func initOutboundDelivery(cfg config.Config) (service.OutboundDispatcher, map[st
 	if len(feishuTargets) > 0 {
 		feishuDispatcher, err := notifications.NewFeishuOutboundDispatcher(feishuTargets)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		dispatchers[service.OutboundTargetTypeFeishuWebhook] = feishuDispatcher
 	}
 	if fileCfg.Multica.ExternalPRDelivery.Enabled {
 		timeout, err := parseDurationSetting(fileCfg.Multica.ExternalPRDelivery.Timeout, 15*time.Second)
 		if err != nil {
-			return nil, nil, fmt.Errorf("multica.external_pr_delivery.timeout: %w", err)
+			return nil, nil, nil, fmt.Errorf("multica.external_pr_delivery.timeout: %w", err)
 		}
 		multicaDispatcher, err := notifications.NewMulticaExternalPRDispatcher(notifications.MulticaExternalPRDispatcherConfig{
 			TargetName:     service.OutboundTargetNameMulticaExternalPR,
@@ -935,18 +940,18 @@ func initOutboundDelivery(cfg config.Config) (service.OutboundDispatcher, map[st
 			Timeout:        timeout,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("multica external PR dispatcher: %w", err)
+			return nil, nil, nil, fmt.Errorf("multica external PR dispatcher: %w", err)
 		}
 		dispatchers[service.OutboundTargetTypeMulticaExternalPR] = multicaDispatcher
 		outboundEventTargets[service.OutboundEventMulticaExternalPRTerminal] = []service.OutboundTarget{{Name: service.OutboundTargetNameMulticaExternalPR, Type: service.OutboundTargetTypeMulticaExternalPR}}
 	}
 	if len(dispatchers) == 0 {
 		slog.Info("outbound delivery disabled", "reason", "no typed outbound dispatcher configured")
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	dispatcher := service.NewOutboundDispatcherMux(dispatchers)
 	slog.Info("outbound delivery enabled", "event_count", len(outboundEventTargets), "feishu_target_count", len(feishuTargets), "typed_dispatcher_count", len(dispatchers))
-	return dispatcher, outboundEventTargets, nil
+	return dispatcher, outboundEventTargets, outboundEventRepos, nil
 }
 
 func initPullRequestMergeNotifier(cfg config.Config) (service.PullRequestMergeNotifier, error) {

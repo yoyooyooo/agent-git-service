@@ -268,9 +268,14 @@ func (s *Service) scanForgejoPullRequestIntegrityScope(ctx context.Context, repo
 		return 0, err
 	}
 	var prs []db.PullRequest
-	prQuery := s.DBForCtx(ctx).Where("repository_id = ?", repo.ID)
+	prQuery := s.DBForCtx(ctx).Preload("Labels").Where("repository_id = ?", repo.ID)
 	if !fullAudit {
-		prQuery = prQuery.Where("state = ? AND merged = ?", db.StateOpen, false)
+		activePRNumbers := s.activePullRequestIntegrityNumbers(ctx, repo.ID)
+		if len(activePRNumbers) > 0 {
+			prQuery = prQuery.Where("(state = ? AND merged = ?) OR number IN ?", db.StateOpen, false, activePRNumbers)
+		} else {
+			prQuery = prQuery.Where("state = ? AND merged = ?", db.StateOpen, false)
+		}
 	}
 	if err := prQuery.Order("number").Find(&prs).Error; err != nil {
 		return 0, fmt.Errorf("list AGS pull requests for integrity scan: %w", err)
@@ -326,6 +331,12 @@ func (s *Service) scanForgejoPullRequestIntegrityScope(ctx context.Context, repo
 			continue
 		}
 		if strings.TrimSpace(projection.ExternalRepo) != strings.TrimSpace(configuredExternalRepo) {
+			if pr.State == db.StateClosed && pullRequestHasAuditedSupersession(pr) {
+				if err := s.ResolveProjectionRefState(ctx, repoFullName, ProjectionProviderForgejo, ref, pr.HeadSHA, projection.LastSyncedSHA, now); err != nil {
+					return recorded, err
+				}
+				continue
+			}
 			summary := fmt.Sprintf("AGS PR #%d Forgejo mapping coordinates do not match: projection external_repo %q does not match configured Forgejo target %q", pr.Number, projection.ExternalRepo, configuredExternalRepo)
 			if err := s.recordPullRequestIntegrityFailure(ctx, repoFullName, ref, pr, forgejointegration.ProjectionFailurePullRequestAuthorityMissing, pr.HeadSHA, projection.LastSyncedSHA, summary, now); err != nil {
 				return recorded, err
@@ -356,11 +367,28 @@ func (s *Service) scanForgejoPullRequestIntegrityScope(ctx context.Context, repo
 			continue
 		}
 
-		if pr.State == db.StateClosed && !pr.Merged && forgejoPullRequestHasAuditedSupersession(providerPR) {
+		if pullRequestIntegritySuperseded(pr, providerPR, found) {
 			if err := s.ResolveProjectionRefState(ctx, repoFullName, ProjectionProviderForgejo, ref, pr.HeadSHA, providerPR.HeadSHA, now); err != nil {
 				return recorded, err
 			}
 			continue
+		}
+
+		if pr.State == db.StateClosed && !pr.Merged && !pr.ForgejoReopenPending &&
+			strings.EqualFold(strings.TrimSpace(providerPR.State), db.StateOpen) && !providerPR.Merged {
+			prWithRepo := pr
+			prWithRepo.Repository = repo
+			_ = s.DispatchPullRequestClosedIntegrations(ctx, prWithRepo)
+			if _, closeErr := s.ForgejoIntegration.UpdatePullRequestState(ctx, repoFullName, projection.ExternalNumber, ProjectionStateClosed); closeErr == nil {
+				_ = s.DBForCtx(ctx).Model(&db.PullRequestProjection{}).
+					Where("id = ?", projection.ID).
+					Updates(map[string]any{"state": ProjectionStateClosed, "updated_at": now}).Error
+				projection.State = ProjectionStateClosed
+			}
+			if exactPR, exactFound, exactErr := s.ForgejoIntegration.ExactPullRequestSnapshot(ctx, repoFullName, projection.ExternalRepo, projection.ExternalNumber); exactErr == nil && exactFound {
+				providerPR = exactPR
+				live[projection.ExternalNumber] = providerPR
+			}
 		}
 
 		if !forgejoPullRequestStateMatches(pr, providerPR) {
@@ -556,4 +584,36 @@ func (s *Service) recordPullRequestIntegrityFailure(ctx context.Context, repoFul
 		Ref: ref, Branch: pr.BaseRef, Type: failureType, Authority: ProjectionAuthorityAGS,
 		AGSSHA: agsSHA, ExternalSHA: externalSHA, ErrorSummary: summary, OccurredAt: occurredAt,
 	})
+}
+
+func pullRequestIntegritySuperseded(pr db.PullRequest, providerPR forgejointegration.PullRequestSnapshot, hasProviderPR bool) bool {
+	if pr.State != db.StateClosed {
+		return false
+	}
+	if !pr.Merged && hasProviderPR && forgejoPullRequestHasAuditedSupersession(providerPR) {
+		return true
+	}
+	return pullRequestHasAuditedSupersession(pr) && (!hasProviderPR || forgejoPullRequestHasAuditedSupersession(providerPR))
+}
+
+func (s *Service) activePullRequestIntegrityNumbers(ctx context.Context, repoID uint) []int {
+	if s == nil || repoID == 0 {
+		return nil
+	}
+	var refs []string
+	if err := s.DBForCtx(ctx).Model(&db.ProjectionRefState{}).
+		Where("provider = ? AND repository_id = ? AND status = ? AND ref LIKE ?", ProjectionProviderForgejo, repoID, ProjectionStatusActive, "refs/pull/%/projection-integrity").
+		Pluck("ref", &refs).Error; err != nil {
+		return nil
+	}
+	numbers := make([]int, 0, len(refs))
+	for _, ref := range refs {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(ref), "refs/pull/")
+		trimmed = strings.TrimSuffix(trimmed, "/projection-integrity")
+		var n int
+		if _, err := fmt.Sscanf(trimmed, "%d", &n); err == nil && n > 0 {
+			numbers = append(numbers, n)
+		}
+	}
+	return numbers
 }
