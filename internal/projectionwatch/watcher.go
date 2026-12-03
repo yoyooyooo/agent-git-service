@@ -31,6 +31,10 @@ type driftScanner interface {
 	ScanForgejoProjectionDrift(context.Context, int) (int, error)
 }
 
+type mirrorDriftScanner interface {
+	ScanMirrorProjectionDrift(context.Context, int) (int, error)
+}
+
 type pullRequestStateReconciler interface {
 	ReconcileGitHubPullRequestStates(context.Context, int) (int, error)
 }
@@ -185,6 +189,11 @@ func (w *Watcher) reconcileOnce(ctx context.Context, fullAudit bool) (int, int, 
 		n, err := scanner.ScanForgejoProjectionDrift(ctx, w.cfg.Limit)
 		recorded += n
 		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if mirrorScanner, ok := w.source.(mirrorDriftScanner); ok {
+		if _, err := mirrorScanner.ScanMirrorProjectionDrift(ctx, w.cfg.Limit); err != nil {
 			errs = append(errs, err)
 		}
 	}

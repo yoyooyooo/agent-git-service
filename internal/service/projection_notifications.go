@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ngaut/agent-git-service/internal/db"
+	"gorm.io/gorm"
 )
 
 // ProjectionFailureAlertMetadata carries action identity that is safe to persist
@@ -61,8 +63,9 @@ func (s *Service) ListProjectionDriftNotifications(ctx context.Context, throttle
 		cutoff := now.Add(-throttle)
 		query = query.Where("last_notified_at IS NULL OR last_notified_at < ?", cutoff)
 	}
-	var rows []db.ProjectionRefState
-	if err := query.Order("last_seen_at asc, id asc").Limit(limit).Find(&rows).Error; err != nil {
+	query = s.applyProjectionDriftRepoScopeSQL(query)
+	rows, err := s.collectEligibleProjectionDriftRows(query, "last_seen_at asc, id asc", limit, true)
+	if err != nil {
 		return nil, err
 	}
 	return projectionDriftNotificationsFromRows(rows), nil
@@ -78,19 +81,141 @@ func (s *Service) ListResolvedProjectionDriftNotifications(ctx context.Context, 
 	if since.IsZero() {
 		since = time.Now().UTC()
 	}
-	var rows []db.ProjectionRefState
-	if err := s.DBForCtx(ctx).
+	query := s.DBForCtx(ctx).
 		Where("status = ?", ProjectionStatusResolved).
 		Where("resolved_at IS NOT NULL").
 		Where("resolved_at >= ?", since.UTC()).
 		Where("last_notified_at IS NOT NULL").
-		Where("resolved_at > last_notified_at").
-		Order("resolved_at asc, id asc").
-		Limit(limit).
-		Find(&rows).Error; err != nil {
+		Where("resolved_at > last_notified_at")
+	query = s.applyProjectionDriftRepoScopeSQL(query)
+	rows, err := s.collectEligibleProjectionDriftRows(query, "resolved_at asc, id asc", limit, false)
+	if err != nil {
 		return nil, err
 	}
 	return projectionDriftNotificationsFromRows(rows), nil
+}
+
+func (s *Service) applyProjectionDriftRepoScopeSQL(query *gorm.DB) *gorm.DB {
+	if s == nil || len(s.OutboundEventRepos) == 0 {
+		return query
+	}
+	patterns := s.OutboundEventRepos[OutboundEventProjectionDrift]
+	if len(patterns) == 0 {
+		return query
+	}
+	clauses := make([]string, 0, len(patterns))
+	args := make([]any, 0, len(patterns))
+	for _, raw := range patterns {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		if p == "" {
+			continue
+		}
+		if p == "*" {
+			return query
+		}
+		if strings.HasSuffix(p, "/*") && !strings.ContainsAny(strings.TrimSuffix(p, "/*"), "*?[") {
+			owner := strings.TrimSuffix(p, "/*")
+			escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(owner)
+			clauses = append(clauses, `LOWER(repo_full_name) LIKE ? ESCAPE '\'`)
+			args = append(args, escaped+"/%")
+			continue
+		}
+		if !strings.ContainsAny(p, "*?[") {
+			clauses = append(clauses, "LOWER(repo_full_name) = ?")
+			args = append(args, p)
+			continue
+		}
+		return query
+	}
+	if len(clauses) == 0 {
+		return query
+	}
+	return query.Where("("+strings.Join(clauses, " OR ")+")", args...)
+}
+
+func (s *Service) collectEligibleProjectionDriftRows(base *gorm.DB, order string, limit int, requireSubjectEnabled bool) ([]db.ProjectionRefState, error) {
+	batchSize := limit * 2
+	if batchSize < 50 {
+		batchSize = 50
+	}
+	out := make([]db.ProjectionRefState, 0, limit)
+	offset := 0
+	for len(out) < limit && offset < 2000 {
+		var batch []db.ProjectionRefState
+		if err := base.Session(&gorm.Session{}).Order(order).Offset(offset).Limit(batchSize).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		offset += len(batch)
+		for _, row := range batch {
+			if !s.OutboundEventRepoAllowed(OutboundEventProjectionDrift, row.RepoFullName) {
+				continue
+			}
+			if requireSubjectEnabled && !s.isProjectionRefSubjectEnabled(row.Provider, row.RepoFullName, row.Ref) {
+				continue
+			}
+			out = append(out, row)
+			if len(out) >= limit {
+				break
+			}
+		}
+		if len(batch) < batchSize {
+			break
+		}
+	}
+	return out, nil
+}
+
+// isProjectionRefSubjectEnabled reports whether a persisted drift row belongs
+// to an enabled provider/repository mapping and non-excluded mirror branch.
+// When no provider integrations are wired (for pure database unit tests), all
+// persisted subjects remain visible.
+func (s *Service) isProjectionRefSubjectEnabled(provider, repoFullName, ref string) bool {
+	if s == nil || (s.ForgejoIntegration == nil && s.GitLabIntegration == nil && s.GitHubIntegration == nil) {
+		return true
+	}
+	repoFullName = strings.TrimSpace(repoFullName)
+	ref = strings.TrimSpace(ref)
+	branch, isBranchRef := strings.CutPrefix(ref, "refs/heads/")
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "", ProjectionProviderForgejo:
+		if s.ForgejoIntegration == nil {
+			return false
+		}
+		if _, err := s.ForgejoIntegration.ConfiguredTargetFullName(repoFullName); err != nil {
+			return false
+		}
+		if isBranchRef && branch != "" && !s.ForgejoIntegration.MirrorBranchEnabled(branch) {
+			return false
+		}
+		return true
+	case ProjectionProviderGitLab:
+		if s.GitLabIntegration == nil {
+			return false
+		}
+		if _, ok := s.GitLabIntegration.ProjectPathForRepo(repoFullName); !ok {
+			return false
+		}
+		if isBranchRef && branch != "" && !s.GitLabIntegration.MirrorBranchEnabled(branch) {
+			return false
+		}
+		return true
+	case ProjectionProviderGitHub:
+		if s.GitHubIntegration == nil {
+			return false
+		}
+		if _, ok := s.GitHubIntegration.TargetRepoFor(repoFullName); !ok {
+			return false
+		}
+		if isBranchRef && branch != "" && !s.GitHubIntegration.MirrorBranchEnabled(branch) {
+			return false
+		}
+		return true
+	default:
+		return true
+	}
 }
 
 func projectionDriftNotificationsFromRows(rows []db.ProjectionRefState) []ProjectionDriftNotification {

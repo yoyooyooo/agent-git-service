@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/ngaut/agent-git-service/internal/attribution"
 	"github.com/ngaut/agent-git-service/internal/db"
@@ -645,6 +646,9 @@ func (s *Service) ensureGitLabShadowMergeRequest(ctx context.Context, repoFullNa
 	}); err != nil {
 		return gitlabintegration.ShadowMergeRequestResult{}, false, fmt.Errorf("record GitLab projection: %w", err)
 	}
+	if headBranch := strings.TrimSpace(pr.HeadRef); headBranch != "" {
+		_ = s.ResolveProjectionRefState(ctx, repoFullName, ProjectionProviderGitLab, "refs/heads/"+headBranch, headSHA, headSHA, time.Now().UTC())
+	}
 	slog.InfoContext(ctx, "gitlab shadow merge request projection recorded", "repo", repoFullName, "pr_number", pr.Number, "external_number", res.IID)
 	return res, true, nil
 }
@@ -717,6 +721,9 @@ func (s *Service) ensureGitHubShadowPullRequestOnce(ctx context.Context, repoFul
 		LastSyncedSHA:  headSHA,
 	}); err != nil {
 		return githubintegration.ShadowPullRequestResult{}, false, fmt.Errorf("record GitHub projection: %w", err)
+	}
+	if headBranch := strings.TrimSpace(pr.HeadRef); headBranch != "" {
+		_ = s.ResolveProjectionRefState(ctx, repoFullName, ProjectionProviderGitHub, "refs/heads/"+headBranch, headSHA, headSHA, time.Now().UTC())
 	}
 	slog.InfoContext(ctx, "github shadow pull request projection recorded", "repo", repoFullName, "pr_number", pr.Number, "external_number", res.Number)
 	return res, true, nil

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ngaut/agent-git-service/internal/db"
+	"github.com/ngaut/agent-git-service/internal/integrations"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -51,6 +52,19 @@ func IsProjectionAlertingError(err error) bool {
 	return errors.As(err, &alertErr)
 }
 
+// OutboundEventRepoAllowed reports whether repoFullName is admitted by the
+// configured repository allowlist for eventType. Empty allowlists admit all repos.
+func (s *Service) OutboundEventRepoAllowed(eventType, repoFullName string) bool {
+	if s == nil || len(s.OutboundEventRepos) == 0 {
+		return true
+	}
+	patterns := s.OutboundEventRepos[strings.TrimSpace(eventType)]
+	if len(patterns) == 0 {
+		return true
+	}
+	return integrations.MatchOutboundRepoPatterns(patterns, repoFullName)
+}
+
 func (s *Service) NotifyProjectionDrift(ctx context.Context, note ProjectionDriftNotification) error {
 	deliveries, err := s.enqueueProjectionDriftOutboundIntents(ctx, note, false)
 	if err != nil {
@@ -74,6 +88,9 @@ func (s *Service) enqueueProjectionDriftOutboundIntents(ctx context.Context, not
 	targets := s.OutboundEventTargets[OutboundEventProjectionDrift]
 	if len(targets) == 0 {
 		return nil, &ProjectionAlertingError{Outcome: ProjectionAlertingOutcomeTargetMissing, Cause: fmt.Errorf("projection_drift outbound target is not configured")}
+	}
+	if !s.OutboundEventRepoAllowed(OutboundEventProjectionDrift, note.RepoFullName) {
+		return nil, nil
 	}
 	state := "active"
 	if resolved {

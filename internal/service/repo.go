@@ -90,6 +90,7 @@ type Service struct {
 	PullRequestMergeNotifier      PullRequestMergeNotifier
 	OutboundDispatcher            OutboundDispatcher
 	OutboundEventTargets          map[string][]OutboundTarget
+	OutboundEventRepos            map[string][]string
 	// AccessGrantRequireCI reports whether workload pr.merge must see exact-head CI
 	// success for the given repository full name. Nil means require CI everywhere.
 	AccessGrantRequireCI func(repoFullName string) bool

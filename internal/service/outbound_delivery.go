@@ -15,6 +15,7 @@ import (
 	"github.com/ngaut/agent-git-service/internal/multicaprojection"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 const (
@@ -171,6 +172,19 @@ func (s *Service) EnqueueOutboundDelivery(ctx context.Context, intent OutboundDe
 		MergeSHA:       strings.TrimSpace(intent.MergeSHA),
 	}
 	database := s.DBForCtx(ctx)
+	var existing db.OutboundDelivery
+	lookupErr := database.Session(&gorm.Session{Logger: gormlogger.Discard}).
+		Where("idempotency_key = ?", intent.IdempotencyKey).
+		First(&existing).Error
+	if lookupErr == nil {
+		if existing.EventType != intent.EventType || existing.TargetName != intent.TargetName || existing.TargetType != intent.TargetType || existing.PayloadVersion != intent.PayloadVersion || string(existing.PayloadJSON) != intent.PayloadJSON {
+			return db.OutboundDelivery{}, false, fmt.Errorf("outbound idempotency key conflicts with event, target, type, version, or payload")
+		}
+		return existing, false, nil
+	} else if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+		return db.OutboundDelivery{}, false, lookupErr
+	}
+
 	res := database.Clauses(clause.OnConflict{DoNothing: true}).Create(&delivery)
 	if res.Error != nil {
 		return db.OutboundDelivery{}, false, res.Error
@@ -178,7 +192,6 @@ func (s *Service) EnqueueOutboundDelivery(ctx context.Context, intent OutboundDe
 	if res.RowsAffected == 1 {
 		return delivery, true, nil
 	}
-	var existing db.OutboundDelivery
 	if err := database.Where("idempotency_key = ?", intent.IdempotencyKey).First(&existing).Error; err != nil {
 		return db.OutboundDelivery{}, false, err
 	}

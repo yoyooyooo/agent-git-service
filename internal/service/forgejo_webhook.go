@@ -1106,6 +1106,9 @@ func (s *Service) handleForgejoDeletedBranch(ctx context.Context, event forgejoi
 			slog.WarnContext(ctx, "delete GitLab source branch failed", "repo", pr.Repository.FullName, "branch", branch, "error", err)
 		} else {
 			result.GitLabSourceBranchDeleted = handled
+			if handled {
+				_ = s.ResolveProjectionRefState(ctx, pr.Repository.FullName, ProjectionProviderGitLab, ref, "", "", time.Now().UTC())
+			}
 		}
 	}
 	if s.GitHubIntegration != nil && repoPath != "" {
@@ -1113,6 +1116,9 @@ func (s *Service) handleForgejoDeletedBranch(ctx context.Context, event forgejoi
 			slog.WarnContext(ctx, "delete GitHub source branch failed", "repo", pr.Repository.FullName, "branch", branch, "error", err)
 		} else {
 			result.GitHubSourceBranchDeleted = handled
+			if handled {
+				_ = s.ResolveProjectionRefState(ctx, pr.Repository.FullName, ProjectionProviderGitHub, ref, "", "", time.Now().UTC())
+			}
 		}
 	}
 	s.projectSourceBranchDeletedToMultica(ctx, pr, projection, result.GitLabSourceBranchDeleted, result.GitHubSourceBranchDeleted)
