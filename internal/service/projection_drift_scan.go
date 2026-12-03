@@ -289,15 +289,32 @@ func (s *Service) ScanMirrorProjectionDrift(ctx context.Context, limit int) (int
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	var states []db.ProjectionRefState
-	if err := s.DBForCtx(ctx).
-		Where("status = ? AND provider IN ?", ProjectionStatusActive, []string{ProjectionProviderGitLab, ProjectionProviderGitHub}).
-		Order("last_seen_at asc, id asc").
-		Limit(limit * 4).
-		Find(&states).Error; err != nil {
+	s.mirrorProjectionScanMu.Lock()
+	defer s.mirrorProjectionScanMu.Unlock()
+
+	batchLimit := limit * 4
+	loadBatch := func(afterID uint) ([]db.ProjectionRefState, error) {
+		var rows []db.ProjectionRefState
+		err := s.DBForCtx(ctx).
+			Where("id > ? AND status = ? AND provider IN ?", afterID, ProjectionStatusActive, []string{ProjectionProviderGitLab, ProjectionProviderGitHub}).
+			Order("id asc").
+			Limit(batchLimit).
+			Find(&rows).Error
+		return rows, err
+	}
+	states, err := loadBatch(s.mirrorProjectionScanCursor)
+	if err != nil {
 		return 0, err
 	}
+	if len(states) == 0 && s.mirrorProjectionScanCursor > 0 {
+		s.mirrorProjectionScanCursor = 0
+		states, err = loadBatch(0)
+		if err != nil {
+			return 0, err
+		}
+	}
 	if len(states) == 0 {
+		s.mirrorProjectionScanCursor = 0
 		return 0, nil
 	}
 	now := time.Now().UTC()
@@ -309,6 +326,7 @@ func (s *Service) ScanMirrorProjectionDrift(ctx context.Context, limit int) (int
 	grouped := map[groupKey][]db.ProjectionRefState{}
 	var groupOrder []groupKey
 	var errs []error
+	rowGroups := make(map[uint]groupKey, len(states))
 	for _, state := range states {
 		if !s.isProjectionRefSubjectEnabled(state.Provider, state.RepoFullName, state.Ref) {
 			if err := s.ResolveProjectionRefState(ctx, state.RepoFullName, state.Provider, state.Ref, "", "", now); err != nil {
@@ -326,16 +344,40 @@ func (s *Service) ScanMirrorProjectionDrift(ctx context.Context, limit int) (int
 			groupOrder = append(groupOrder, key)
 		}
 		grouped[key] = append(grouped[key], state)
+		rowGroups[state.ID] = key
 	}
 	if s.Git == nil {
+		s.mirrorProjectionScanCursor = 0
 		return resolved, joinServiceErrors(errs)
 	}
 	scannedGroups := 0
+	scannedGroupSet := make(map[groupKey]struct{}, limit)
 	for _, key := range groupOrder {
 		if scannedGroups >= limit {
 			break
 		}
 		scannedGroups++
+		scannedGroupSet[key] = struct{}{}
+	}
+	if len(groupOrder) > limit {
+		var firstUnscannedID uint
+		for _, state := range states {
+			if key, ok := rowGroups[state.ID]; ok {
+				if _, scanned := scannedGroupSet[key]; !scanned {
+					firstUnscannedID = state.ID
+					break
+				}
+			}
+		}
+		if firstUnscannedID > 0 {
+			s.mirrorProjectionScanCursor = firstUnscannedID - 1
+		}
+	} else if len(states) < batchLimit {
+		s.mirrorProjectionScanCursor = 0
+	} else {
+		s.mirrorProjectionScanCursor = states[len(states)-1].ID
+	}
+	for _, key := range groupOrder[:scannedGroups] {
 		repoPath, err := s.Git.GetRepoPath(ctx, key.repo)
 		if err != nil {
 			for _, state := range grouped[key] {

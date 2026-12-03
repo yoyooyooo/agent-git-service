@@ -151,8 +151,7 @@ func (s *Service) selectOutboundDeliveryGCIDs(
 	var lastUpdated time.Time
 	var lastID uint
 	hasCursor := false
-	maxScans := 20
-	for scans := 0; scans < maxScans && len(ids) < limit; scans++ {
+	for len(ids) < limit {
 		query := s.DBForCtx(ctx).Model(&db.OutboundDelivery{}).
 			Select("id", "event_type", "status", "target_name", "idempotency_key", "updated_at").
 			Where("status = ? AND updated_at < ?", status, cutoff)

@@ -203,10 +203,18 @@ func (c Config) MirrorBranchEnabled(branch string) bool {
 
 // MirrorBranchEnabled reports whether this integration mirrors a branch.
 func (i *Integration) MirrorBranchEnabled(branch string) bool {
-	if i == nil || i.ready() != nil {
+	if i == nil || !i.cfg.Enabled {
+		return false
+	}
+	if authority := strings.TrimSpace(i.cfg.MergeAuthority); authority != "" && !strings.EqualFold(authority, "forgejo") {
 		return false
 	}
 	return i.cfg.MirrorBranchEnabled(branch)
+}
+
+// Ready reports whether this integration is enabled and has operational credentials/URL.
+func (i *Integration) Ready() bool {
+	return i != nil && i.ready() == nil
 }
 
 // RemoteHeads lists live refs/heads/* on the configured GitLab remote for repoFullName.

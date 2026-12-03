@@ -8,6 +8,8 @@ import (
 
 	"github.com/ngaut/agent-git-service/internal/db"
 	"github.com/ngaut/agent-git-service/internal/forgejointegration"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func pullRequestProjectionIntegrityRef(number int) string {
@@ -358,6 +360,16 @@ func (s *Service) scanForgejoPullRequestIntegrityScope(ctx context.Context, repo
 				delete(live, projection.ExternalNumber)
 			}
 		}
+		if pullRequestIntegritySuperseded(pr, providerPR, found) {
+			externalSHA := projection.LastSyncedSHA
+			if found {
+				externalSHA = providerPR.HeadSHA
+			}
+			if err := s.ResolveProjectionRefState(ctx, repoFullName, ProjectionProviderForgejo, ref, pr.HeadSHA, externalSHA, now); err != nil {
+				return recorded, err
+			}
+			continue
+		}
 		if !found {
 			summary := fmt.Sprintf("AGS PR #%d projection points to missing Forgejo PR #%d", pr.Number, projection.ExternalNumber)
 			if err := s.recordPullRequestIntegrityFailure(ctx, repoFullName, ref, pr, forgejointegration.ProjectionFailurePullRequestProjectionMissing, pr.HeadSHA, projection.LastSyncedSHA, summary, now); err != nil {
@@ -367,23 +379,16 @@ func (s *Service) scanForgejoPullRequestIntegrityScope(ctx context.Context, repo
 			continue
 		}
 
-		if pullRequestIntegritySuperseded(pr, providerPR, found) {
-			if err := s.ResolveProjectionRefState(ctx, repoFullName, ProjectionProviderForgejo, ref, pr.HeadSHA, providerPR.HeadSHA, now); err != nil {
-				return recorded, err
-			}
-			continue
-		}
-
 		if pr.State == db.StateClosed && !pr.Merged && !pr.ForgejoReopenPending &&
-			strings.EqualFold(strings.TrimSpace(providerPR.State), db.StateOpen) && !providerPR.Merged {
-			prWithRepo := pr
-			prWithRepo.Repository = repo
-			_ = s.DispatchPullRequestClosedIntegrations(ctx, prWithRepo)
-			if _, closeErr := s.ForgejoIntegration.UpdatePullRequestState(ctx, repoFullName, projection.ExternalNumber, ProjectionStateClosed); closeErr == nil {
-				_ = s.DBForCtx(ctx).Model(&db.PullRequestProjection{}).
-					Where("id = ?", projection.ID).
-					Updates(map[string]any{"state": ProjectionStateClosed, "updated_at": now}).Error
+			strings.EqualFold(strings.TrimSpace(providerPR.State), db.StateOpen) && !providerPR.Merged &&
+			forgejoPullRequestCoordinateMismatch(pr, projection, providerPR, configuredExternalRepo) == "" &&
+			forgejoPullRequestHeadMatches(pr, providerPR) {
+			closedProvider, closeErr := s.closeStaleOpenForgejoProjectionFromScan(ctx, repoFullName, pr, projection, now)
+			if closeErr == nil && closedProvider {
 				projection.State = ProjectionStateClosed
+				prWithRepo := pr
+				prWithRepo.Repository = repo
+				_ = s.DispatchPullRequestClosedIntegrations(ctx, prWithRepo)
 			}
 			if exactPR, exactFound, exactErr := s.ForgejoIntegration.ExactPullRequestSnapshot(ctx, repoFullName, projection.ExternalRepo, projection.ExternalNumber); exactErr == nil && exactFound {
 				providerPR = exactPR
@@ -584,6 +589,54 @@ func (s *Service) recordPullRequestIntegrityFailure(ctx context.Context, repoFul
 		Ref: ref, Branch: pr.BaseRef, Type: failureType, Authority: ProjectionAuthorityAGS,
 		AGSSHA: agsSHA, ExternalSHA: externalSHA, ErrorSummary: summary, OccurredAt: occurredAt,
 	})
+}
+
+func (s *Service) closeStaleOpenForgejoProjectionFromScan(
+	ctx context.Context,
+	repoFullName string,
+	observed db.PullRequest,
+	projection db.PullRequestProjection,
+	now time.Time,
+) (bool, error) {
+	if s == nil || s.ForgejoIntegration == nil || observed.ID == 0 || projection.ID == 0 || projection.ExternalNumber <= 0 {
+		return false, nil
+	}
+	closed := false
+	err := s.DBForCtx(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockPRProjectionSet(tx, observed.ID); err != nil {
+			return err
+		}
+		var binding db.PullRequestProjection
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&binding, projection.ID).Error; err != nil {
+			return err
+		}
+		var current db.PullRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, observed.ID).Error; err != nil {
+			return err
+		}
+		if current.State != db.StateClosed || current.Merged || current.ForgejoReopenPending ||
+			current.LifecycleGeneration != observed.LifecycleGeneration ||
+			!equalOptionalLifecycleTime(current.ForgejoLifecycleAt, observed.ForgejoLifecycleAt) {
+			return nil
+		}
+		if binding.PullRequestID != observed.ID || binding.Provider != ProjectionProviderForgejo ||
+			binding.ExternalRepo != projection.ExternalRepo || binding.ExternalNumber != projection.ExternalNumber {
+			return nil
+		}
+		if _, err := s.ForgejoIntegration.UpdatePullRequestState(ctx, repoFullName, binding.ExternalNumber, ProjectionStateClosed); err != nil {
+			return err
+		}
+		closed = true
+		return tx.Model(&binding).Updates(map[string]any{"state": ProjectionStateClosed, "updated_at": now}).Error
+	})
+	return closed, err
+}
+
+func equalOptionalLifecycleTime(a, b *time.Time) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return a == nil || a.Equal(*b)
 }
 
 func pullRequestIntegritySuperseded(pr db.PullRequest, providerPR forgejointegration.PullRequestSnapshot, hasProviderPR bool) bool {

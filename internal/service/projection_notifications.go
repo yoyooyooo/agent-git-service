@@ -64,7 +64,7 @@ func (s *Service) ListProjectionDriftNotifications(ctx context.Context, throttle
 		query = query.Where("last_notified_at IS NULL OR last_notified_at < ?", cutoff)
 	}
 	query = s.applyProjectionDriftRepoScopeSQL(query)
-	rows, err := s.collectEligibleProjectionDriftRows(query, "last_seen_at asc, id asc", limit, true)
+	rows, err := s.collectEligibleProjectionDriftRows(query, "last_seen_at", limit, true)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +88,7 @@ func (s *Service) ListResolvedProjectionDriftNotifications(ctx context.Context, 
 		Where("last_notified_at IS NOT NULL").
 		Where("resolved_at > last_notified_at")
 	query = s.applyProjectionDriftRepoScopeSQL(query)
-	rows, err := s.collectEligibleProjectionDriftRows(query, "resolved_at asc, id asc", limit, false)
+	rows, err := s.collectEligibleProjectionDriftRows(query, "resolved_at", limit, false)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +105,7 @@ func (s *Service) applyProjectionDriftRepoScopeSQL(query *gorm.DB) *gorm.DB {
 	}
 	clauses := make([]string, 0, len(patterns))
 	args := make([]any, 0, len(patterns))
+	escapeClause := sqlLikeEscapeClause(query)
 	for _, raw := range patterns {
 		p := strings.ToLower(strings.TrimSpace(raw))
 		if p == "" {
@@ -116,7 +117,7 @@ func (s *Service) applyProjectionDriftRepoScopeSQL(query *gorm.DB) *gorm.DB {
 		if strings.HasSuffix(p, "/*") && !strings.ContainsAny(strings.TrimSuffix(p, "/*"), "*?[") {
 			owner := strings.TrimSuffix(p, "/*")
 			escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(owner)
-			clauses = append(clauses, `LOWER(repo_full_name) LIKE ? ESCAPE '\'`)
+			clauses = append(clauses, "LOWER(repo_full_name) LIKE ?"+escapeClause)
 			args = append(args, escaped+"/%")
 			continue
 		}
@@ -133,23 +134,36 @@ func (s *Service) applyProjectionDriftRepoScopeSQL(query *gorm.DB) *gorm.DB {
 	return query.Where("("+strings.Join(clauses, " OR ")+")", args...)
 }
 
-func (s *Service) collectEligibleProjectionDriftRows(base *gorm.DB, order string, limit int, requireSubjectEnabled bool) ([]db.ProjectionRefState, error) {
+func (s *Service) collectEligibleProjectionDriftRows(base *gorm.DB, timeColumn string, limit int, requireSubjectEnabled bool) ([]db.ProjectionRefState, error) {
 	batchSize := limit * 2
 	if batchSize < 50 {
 		batchSize = 50
 	}
 	out := make([]db.ProjectionRefState, 0, limit)
-	offset := 0
-	for len(out) < limit && offset < 2000 {
+	var lastTime time.Time
+	var lastID uint
+	hasCursor := false
+	order := timeColumn + " asc, id asc"
+	for len(out) < limit {
+		query := base.Session(&gorm.Session{})
+		if hasCursor {
+			query = query.Where("("+timeColumn+" > ?) OR ("+timeColumn+" = ? AND id > ?)", lastTime, lastTime, lastID)
+		}
 		var batch []db.ProjectionRefState
-		if err := base.Session(&gorm.Session{}).Order(order).Offset(offset).Limit(batchSize).Find(&batch).Error; err != nil {
+		if err := query.Order(order).Limit(batchSize).Find(&batch).Error; err != nil {
 			return nil, err
 		}
 		if len(batch) == 0 {
 			break
 		}
-		offset += len(batch)
 		for _, row := range batch {
+			rowTime := row.LastSeenAt
+			if timeColumn == "resolved_at" && row.ResolvedAt != nil {
+				rowTime = *row.ResolvedAt
+			}
+			lastTime = rowTime
+			lastID = row.ID
+			hasCursor = true
 			if !s.OutboundEventRepoAllowed(OutboundEventProjectionDrift, row.RepoFullName) {
 				continue
 			}
