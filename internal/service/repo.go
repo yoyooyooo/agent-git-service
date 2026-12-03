@@ -79,6 +79,8 @@ type Service struct {
 	githubProjectionJobLocks           sync.Map
 	githubProjectionScanMu             sync.Mutex
 	githubProjectionScanCursor         uint
+	mirrorProjectionScanMu             sync.Mutex
+	mirrorProjectionScanCursor         uint
 	MulticaProjection                  *multicaprojection.Projection
 	ExecutionContextPuller             interface {
 		Pull(context.Context, executioncontext.PullRequest) (executioncontext.PullResult, error)

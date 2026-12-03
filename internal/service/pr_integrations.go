@@ -722,7 +722,8 @@ func (s *Service) ensureGitHubShadowPullRequestOnce(ctx context.Context, repoFul
 	}); err != nil {
 		return githubintegration.ShadowPullRequestResult{}, false, fmt.Errorf("record GitHub projection: %w", err)
 	}
-	if headBranch := strings.TrimSpace(pr.HeadRef); headBranch != "" {
+	if !strings.EqualFold(strings.TrimSpace(res.State), ProjectionStateClosed) && strings.TrimSpace(pr.HeadRef) != "" {
+		headBranch := strings.TrimSpace(pr.HeadRef)
 		_ = s.ResolveProjectionRefState(ctx, repoFullName, ProjectionProviderGitHub, "refs/heads/"+headBranch, headSHA, headSHA, time.Now().UTC())
 	}
 	slog.InfoContext(ctx, "github shadow pull request projection recorded", "repo", repoFullName, "pr_number", pr.Number, "external_number", res.Number)

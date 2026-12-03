@@ -10,8 +10,10 @@ import (
 
 	"github.com/ngaut/agent-git-service/internal/db"
 	"github.com/ngaut/agent-git-service/internal/forgejointegration"
+	"github.com/ngaut/agent-git-service/internal/githubintegration"
 	"github.com/ngaut/agent-git-service/internal/gitlabintegration"
 	"github.com/ngaut/agent-git-service/internal/gitstore"
+	"gorm.io/gorm"
 )
 
 type recordingOutboundDispatcher struct {
@@ -416,4 +418,195 @@ func TestActivePRIntegrityClosesOrphanProviderPRAndHonorsSupersededMergedPR(t *t
 			t.Fatalf("expected resolved state after supersession, got %s", state.Status)
 		}
 	})
+
+	t.Run("superseded-closed-pr-resolves-even-when-forgejo-pr-missing", func(t *testing.T) {
+		svc, pr, _, client := setupProjectionAlertLifecycle(t, db.StateClosed, false)
+		var repo db.Repository
+		if err := svc.DB.First(&repo, pr.RepositoryID).Error; err != nil {
+			t.Fatal(err)
+		}
+		lbl := db.Label{RepositoryID: repo.ID, Name: MergeIntegritySupersededLabel, Color: "6e7781"}
+		if err := svc.DB.Create(&lbl).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.DB.Model(&pr).Updates(map[string]any{
+			"body": db.LargeText("[AGS-INTEGRITY-SUPERSEDED] Merge-Integrity-Superseded-By: main"),
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.DB.Model(&pr).Association("Labels").Append(&lbl); err != nil {
+			t.Fatal(err)
+		}
+		client.rows = nil
+		delete(client.exactRows, 42)
+
+		ctx := context.Background()
+		if err := svc.recordPullRequestIntegrityFailure(ctx, "example-owner/demo", pullRequestProjectionIntegrityRef(pr.Number), pr,
+			forgejointegration.ProjectionFailurePullRequestProjectionMissing, pr.HeadSHA, "", "missing", time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		recorded, err := svc.scanForgejoPullRequestIntegrity(ctx, "example-owner/demo")
+		if err != nil || recorded != 0 {
+			t.Fatalf("expected superseded closed PR with missing Forgejo PR to resolve, got recorded=%d err=%v", recorded, err)
+		}
+		var state db.ProjectionRefState
+		if err := svc.DB.Where("ref = ?", pullRequestProjectionIntegrityRef(pr.Number)).First(&state).Error; err != nil {
+			t.Fatal(err)
+		}
+		if state.Status != ProjectionStatusResolved {
+			t.Fatalf("expected resolved state, got %s", state.Status)
+		}
+	})
+
+	t.Run("closed-unmerged-ags-pr-does-not-close-open-forgejo-pr-with-mismatched-head-or-reopen-intent", func(t *testing.T) {
+		svc, pr, projection, client := setupProjectionAlertLifecycle(t, db.StateClosed, false)
+		openRow := client.rows[0]
+		openRow.State = db.StateOpen
+		openRow.Merged = false
+		openRow.HeadSHA = strings.Repeat("f", 40)
+		client.rows[0], client.exactRows[42] = openRow, openRow
+		if err := svc.DB.Model(&projection).Update("state", ProjectionStateOpen).Error; err != nil {
+			t.Fatal(err)
+		}
+		recorded, err := svc.scanForgejoPullRequestIntegrity(context.Background(), "example-owner/demo")
+		if err != nil || recorded != 1 {
+			t.Fatalf("expected mismatched head open Forgejo PR to record drift without closing, got recorded=%d err=%v", recorded, err)
+		}
+		if client.exactRows[42].State != db.StateOpen {
+			t.Fatalf("mismatched open Forgejo PR was closed during scan: %#v", client.exactRows[42])
+		}
+
+		// Matching head, but concurrent reopen intent recorded in DB before close helper executes:
+		openRow.HeadSHA = pr.HeadSHA
+		client.rows[0], client.exactRows[42] = openRow, openRow
+		staleObserved := pr
+		if err := svc.DB.Model(&db.PullRequest{}).Where("id = ?", pr.ID).Updates(map[string]any{
+			"forgejo_reopen_pending": true,
+			"lifecycle_generation":   pr.LifecycleGeneration + 1,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		closed, err := svc.closeStaleOpenForgejoProjectionFromScan(context.Background(), "example-owner/demo", staleObserved, projection, time.Now().UTC())
+		if err != nil || closed {
+			t.Fatalf("expected concurrent reopen intent to block scan close, got closed=%v err=%v", closed, err)
+		}
+		if client.exactRows[42].State != db.StateOpen {
+			t.Fatalf("reopening Forgejo PR was closed by stale scan snapshot")
+		}
+	})
+}
+
+func TestScanMirrorProjectionDriftFairCursorAndUnreadyCredentials(t *testing.T) {
+	svc := setupProjectionLifecycleSQLiteService(t)
+	ctx := context.Background()
+	store, err := gitstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Git = store
+
+	var owner db.User
+	if err := svc.DB.First(&owner, "login = ?", "example-owner").Error; err != nil {
+		t.Fatal(err)
+	}
+	repo2 := db.Repository{OwnerID: owner.ID, Name: "demo-two", FullName: "example-owner/demo-two", DefaultBranch: "main"}
+	if err := svc.DB.Create(&repo2).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, full := range []string{"example-owner/demo", "example-owner/demo-two"} {
+		if err := store.Init(ctx, full, "main", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agsPath1, _ := store.GetRepoPath(ctx, "example-owner/demo")
+	mainSHA1, _ := store.HeadSHA(ctx, "example-owner/demo", "main")
+	tree1 := strings.TrimSpace(runProjectionGit(t, agsPath1, "rev-parse", mainSHA1+"^{tree}"))
+	divergedSHA := strings.TrimSpace(runProjectionGit(t, agsPath1, "commit-tree", tree1, "-m", "diverged"))
+
+	agsPath2, _ := store.GetRepoPath(ctx, "example-owner/demo-two")
+	mainSHA2, _ := store.HeadSHA(ctx, "example-owner/demo-two", "main")
+
+	remoteParent := t.TempDir()
+	remote1 := filepath.Join(remoteParent, "example-owner", "demo.git")
+	remote2 := filepath.Join(remoteParent, "example-owner", "demo-two.git")
+	runProjectionGit(t, remoteParent, "init", "--bare", remote1)
+	runProjectionGit(t, remoteParent, "init", "--bare", remote2)
+	runProjectionGit(t, agsPath1, "push", remote1, divergedSHA+":refs/heads/main")
+	runProjectionGit(t, agsPath2, "push", remote2, mainSHA2+":refs/heads/main")
+
+	if err := svc.RecordGitLabProjectionFailure(ctx, "example-owner/demo", ForgejoRefChange{Ref: "refs/heads/main", After: mainSHA1}, fmt.Errorf("diverged")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RecordGitLabProjectionFailure(ctx, "example-owner/demo-two", ForgejoRefChange{Ref: "refs/heads/main", After: mainSHA2}, fmt.Errorf("transient")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unready credentials (empty Token) must NOT falsely resolve active drift as excluded.
+	svc.GitLabIntegration = gitlabintegration.New(gitlabintegration.Config{
+		Enabled:        true,
+		BaseURL:        "file://" + remoteParent,
+		Token:          "",
+		MergeAuthority: "forgejo",
+	}, nil)
+	resolvedUnready, unreadyErr := svc.ScanMirrorProjectionDrift(ctx, 10)
+	if unreadyErr == nil || resolvedUnready != 0 {
+		t.Fatalf("expected readiness error and 0 false resolutions when token missing, got resolved=%d err=%v", resolvedUnready, unreadyErr)
+	}
+
+	// 2. Fair cursor with limit=1 advances past unresolved repo-1 to resolve converged repo-2 on tick 2.
+	svc.mirrorProjectionScanCursor = 0
+	svc.GitLabIntegration = gitlabintegration.New(gitlabintegration.Config{
+		Enabled:        true,
+		BaseURL:        "file://" + remoteParent,
+		Token:          "valid-token",
+		MergeAuthority: "forgejo",
+	}, nil)
+	r1, err := svc.ScanMirrorProjectionDrift(ctx, 1)
+	if err != nil || r1 != 0 || svc.mirrorProjectionScanCursor == 0 {
+		t.Fatalf("tick 1 expected 0 resolved and non-zero cursor, got r1=%d cursor=%d err=%v", r1, svc.mirrorProjectionScanCursor, err)
+	}
+	r2, err := svc.ScanMirrorProjectionDrift(ctx, 1)
+	if err != nil || r2 != 1 {
+		t.Fatalf("tick 2 expected 1 resolved for demo-two, got r2=%d err=%v", r2, err)
+	}
+	if svc.mirrorProjectionScanCursor != 0 {
+		t.Fatalf("expected cursor to wrap to 0 after reaching end, got %d", svc.mirrorProjectionScanCursor)
+	}
+}
+
+func TestClosedGitHubShadowPRDoesNotFalselyResolveBranchDrift(t *testing.T) {
+	svc, pr, client, pushes := retryGitHubService(t)
+	ctx := context.Background()
+	store, err := gitstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Init(ctx, "example-owner/demo", "main", true); err != nil {
+		t.Fatal(err)
+	}
+	svc.Git = store
+	repoPath, _ := store.GetRepoPath(ctx, "example-owner/demo")
+
+	if err := svc.RecordGitHubProjectionFailure(ctx, "example-owner/demo", ForgejoRefChange{Ref: "refs/heads/" + pr.HeadRef, After: pr.HeadSHA}, fmt.Errorf("push failed")); err != nil {
+		t.Fatal(err)
+	}
+	client.exists = true
+	client.remote = githubintegration.PullRequest{Number: 8, State: "closed", HTMLURL: "https://github.example/fixture/repo/pull/8"}
+
+	res, handled, err := svc.ensureGitHubShadowPullRequestOnce(ctx, "example-owner/demo", repoPath, pr.HeadSHA, pr)
+	if err != nil || !handled || res.State != "closed" || *pushes != 0 {
+		t.Fatalf("unexpected shadow result: res=%#v handled=%v pushes=%d err=%v", res, handled, *pushes, err)
+	}
+	var state db.ProjectionRefState
+	if err := svc.DB.Where("provider = ? AND ref = ?", ProjectionProviderGitHub, "refs/heads/"+pr.HeadRef).First(&state).Error; err != nil {
+		t.Fatal(err)
+	}
+	if state.Status != ProjectionStatusActive {
+		t.Fatalf("closed shadow PR without branch push falsely resolved ref drift: %#v", state)
+	}
+
+	// Verify sqlLikeEscapeClause dialect helper directly as well.
+	if got := sqlLikeEscapeClause(&gorm.DB{Config: &gorm.Config{}}); got != ` ESCAPE '\'` {
+		t.Fatalf("unexpected default escape clause: %q", got)
+	}
 }
