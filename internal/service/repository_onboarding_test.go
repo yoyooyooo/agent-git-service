@@ -265,3 +265,74 @@ func TestRepositoryOnboardingUnmappedStatusWithNativeCIDefaultIsPending(t *testi
 		t.Fatalf("explicit configured backend not planned: %+v %v", plan, err)
 	}
 }
+
+func TestRepositoryOnboardingMissingRepoReturnsErrNotFound(t *testing.T) {
+	f := onboardingtest.New(t, false)
+	if _, err := f.Svc.PlanRepositoryOnboarding(f.Context, "acme/does-not-exist", f.Request()); !errors.Is(err, service.ErrNotFound) {
+		t.Fatalf("missing repo err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRepositoryOnboardingAllowsPublicRepoWhenConfigured(t *testing.T) {
+	f := onboardingtest.New(t, false)
+	if err := f.Svc.DB.Model(&db.Repository{}).Where("id = ?", f.Repo.ID).Update("private", false).Error; err != nil {
+		t.Fatalf("mark repo public: %v", err)
+	}
+	// Default private_repos=true without allow_public_repos blocks public repos.
+	blocked, err := f.Svc.PlanRepositoryOnboarding(f.Context, f.Repo.FullName, f.Request())
+	if err != nil || !strings.Contains(strings.Join(blocked.Blockers, ","), "native_provider_visibility_policy_conflict") {
+		t.Fatalf("expected visibility conflict blocker, got plan=%+v err=%v", blocked, err)
+	}
+	// Opting into allow_public_repos lets public repos onboard cleanly.
+	raw, err := os.ReadFile(f.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = bytes.Replace(raw, []byte("private_repos: true"), []byte("private_repos: true\n  allow_public_repos: true"), 1)
+	if err = os.WriteFile(f.ConfigPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.Reload(t)
+	plan, err := f.Svc.PlanRepositoryOnboarding(f.Context, f.Repo.FullName, f.Request())
+	if err != nil || len(plan.Blockers) != 0 || plan.Fingerprint == "" || plan.Provider == nil || plan.Provider.Private {
+		t.Fatalf("expected public repo plan ready, got plan=%+v err=%v", plan, err)
+	}
+}
+
+func TestGrantCollaboratorDirectClearsInvitationAndRequiresSiteAdmin(t *testing.T) {
+	f := onboardingtest.New(t, false)
+	if err := f.Svc.DB.AutoMigrate(&db.RepositoryInvitation{}, &db.Collaborator{}, &db.OutsideCollaborator{}); err != nil {
+		t.Fatalf("migrate collaborator tables: %v", err)
+	}
+	member := db.User{Login: "teammate", Type: db.TypeUser, UserKind: db.UserKindHuman, Status: "active"}
+	if err := f.Svc.DB.Create(&member).Error; err != nil {
+		t.Fatalf("create teammate: %v", err)
+	}
+	inv := db.RepositoryInvitation{
+		RepositoryID: f.Repo.ID,
+		InviteeID:    member.ID,
+		InviterID:    f.Repo.OwnerID,
+		Permissions:  "admin",
+	}
+	if err := f.Svc.CreateInvitation(f.Context, &inv); err != nil {
+		t.Fatalf("create invitation: %v", err)
+	}
+	// Non-site-admin cannot call direct grant.
+	memberCtx := service.ContextWithUser(context.Background(), member)
+	if _, err := f.Svc.GrantCollaboratorDirect(memberCtx, f.Repo.FullName, member.Login, "admin"); !errors.Is(err, service.ErrForbidden) {
+		t.Fatalf("non-admin direct grant err = %v, want ErrForbidden", err)
+	}
+	// Fresh native human site admin grants directly and clears pending invitation.
+	res, err := f.Svc.GrantCollaboratorDirect(f.Context, f.Repo.FullName, member.Login, "admin")
+	if err != nil || !res.Granted || res.Username != member.Login || res.Permission != "admin" {
+		t.Fatalf("direct grant failed: res=%+v err=%v", res, err)
+	}
+	isCollab, err := f.Svc.IsCollaborator(f.Context, f.Repo.ID, member.ID)
+	if err != nil || !isCollab {
+		t.Fatalf("expected active collaborator after direct grant: isCollab=%v err=%v", isCollab, err)
+	}
+	var pendingCount int64
+	if err := f.Svc.DB.Model(&db.RepositoryInvitation{}).Where("repository_id = ? AND invitee_id = ?", f.Repo.ID, member.ID).Count(&pendingCount).Error; err != nil || pendingCount != 0 {
+		t.Fatalf("expected pending invitation cleared, count=%d err=%v", pendingCount, err)
+	}
+}

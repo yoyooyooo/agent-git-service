@@ -106,6 +106,7 @@ type ForgejoConfig struct {
 	WebhookSecretFile           string                              `yaml:"webhook_secret_file"`
 	DefaultOwner                string                              `yaml:"default_owner"`
 	PrivateRepos                bool                                `yaml:"private_repos"`
+	AllowPublicRepos            bool                                `yaml:"allow_public_repos"`
 	AutoCreateRepo              bool                                `yaml:"auto_create_repo"`
 	AutoPR                      bool                                `yaml:"auto_pr"`
 	DefaultBaseBranch           string                              `yaml:"default_base_branch"`
