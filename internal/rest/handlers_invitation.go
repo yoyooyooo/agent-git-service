@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -130,6 +131,44 @@ func (d *Deps) DeclineInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// GrantCollaboratorDirect handles PUT /api/ext/v1/repos/{owner}/{repo}/collaborators/{username}
+func (d *Deps) GrantCollaboratorDirect(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.RawQuery != "" || r.Header.Get("Content-Encoding") != "" || len(r.Header.Values("Authorization")) > 1 {
+		respond.Error(w, http.StatusBadRequest, "Invalid collaborator grant envelope")
+		return
+	}
+	var body struct {
+		Permission string `json:"permission"`
+	}
+	if err := decodeBodyStrictOptional(r, &body); err != nil {
+		respond.ValidationFailed(w, "invalid body")
+		return
+	}
+	permission, ok := normalizeCollaboratorPermission(body.Permission)
+	if !ok {
+		respond.ValidationFailed(w, service.GrantPermissionValidationMessage)
+		return
+	}
+	result, err := d.Svc.GrantCollaboratorDirect(r.Context(), repoFullName(r), pathParam(r, "username"), permission)
+	if err != nil {
+		status, message, code := http.StatusInternalServerError, "Direct collaborator grant failed", "collaborator_grant_failed"
+		switch {
+		case errors.Is(err, service.ErrUnauthorized):
+			status, message, code = http.StatusUnauthorized, "Requires authentication", "unauthorized"
+		case errors.Is(err, service.ErrForbidden):
+			status, message, code = http.StatusForbidden, "Native human site administrator required", "forbidden"
+		case errors.Is(err, service.ErrNotFound):
+			status, message, code = http.StatusNotFound, "Repository or user not found", "not_found"
+		case errors.Is(err, service.ErrValidation):
+			status, message, code = http.StatusUnprocessableEntity, service.GrantPermissionValidationMessage, "validation_failed"
+		}
+		respond.JSON(w, status, map[string]any{"message": message, "code": code})
+		return
+	}
+	respond.JSON(w, http.StatusOK, result)
 }
 
 // AddCollaborator handles PUT /api/v3/repos/{owner}/{repo}/collaborators/{username}

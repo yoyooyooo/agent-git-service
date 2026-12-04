@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ngaut/agent-git-service/internal/db"
 
@@ -118,6 +119,49 @@ func (s *Service) DeclineInvitation(ctx context.Context, inviteID, userID uint) 
 	}
 
 	return s.DBForCtx(ctx).Delete(&db.RepositoryInvitation{}, inviteID).Error
+}
+
+// CollaboratorGrantResult describes an authoritative direct collaborator grant.
+type CollaboratorGrantResult struct {
+	Schema     string `json:"schema"`
+	Repository string `json:"repository"`
+	Username   string `json:"username"`
+	Permission string `json:"permission"`
+	Granted    bool   `json:"granted"`
+}
+
+// GrantCollaboratorDirect grants repository collaborator access directly without
+// requiring an interactive invitation acceptance. Restricted to a fresh native
+// human site administrator who also holds admin permission on the repository.
+func (s *Service) GrantCollaboratorDirect(ctx context.Context, fullName, username, permission string) (CollaboratorGrantResult, error) {
+	repo, err := s.requireRepositoryOnboardingOperator(ctx, fullName)
+	if err != nil {
+		return CollaboratorGrantResult{}, err
+	}
+	normalized, ok := NormalizeGrantPermission(permission)
+	if !ok {
+		return CollaboratorGrantResult{}, fmt.Errorf("%w: %s", ErrValidation, GrantPermissionValidationMessage)
+	}
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return CollaboratorGrantResult{}, ErrNotFound
+	}
+	invitee, err := s.GetUser(ctx, username)
+	if err != nil {
+		return CollaboratorGrantResult{}, ErrNotFound
+	}
+	if invitee.ID != repo.OwnerID {
+		if err := s.AddCollaborator(ctx, repo.ID, invitee.ID, normalized); err != nil {
+			return CollaboratorGrantResult{}, err
+		}
+	}
+	return CollaboratorGrantResult{
+		Schema:     "ags.collaborator-grant.v1",
+		Repository: repo.FullName,
+		Username:   invitee.Login,
+		Permission: normalized,
+		Granted:    true,
+	}, nil
 }
 
 // AddCollaborator adds a user as a collaborator to a repository.

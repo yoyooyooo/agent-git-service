@@ -16,6 +16,7 @@ import (
 	"github.com/ngaut/agent-git-service/internal/db"
 	"github.com/ngaut/agent-git-service/internal/forgejointegration"
 	"github.com/ngaut/agent-git-service/internal/integrations"
+	"gorm.io/gorm"
 )
 
 var ErrRepositoryOnboardingUnavailable = errors.New("repository onboarding unavailable")
@@ -89,6 +90,9 @@ func (s *Service) requireRepositoryOnboardingOperator(ctx context.Context, fullN
 	}
 	repo, err := s.projectionRepository(ctx, fullName)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return repo, ErrNotFound
+		}
 		return repo, err
 	}
 	permission, err := s.currentRepoAccess(ctx, repo.ID, current.ID)
@@ -213,7 +217,7 @@ func (s *Service) planRepositoryOnboarding(ctx context.Context, fullName string,
 	if !mapped {
 		work.readback.Blockers = append(work.readback.Blockers, "repository_not_configured")
 	}
-	if repo.Private != cfg.Forgejo.PrivateRepos {
+	if repo.Private != cfg.Forgejo.PrivateRepos && !(cfg.Forgejo.AllowPublicRepos && !repo.Private) {
 		work.readback.Blockers = append(work.readback.Blockers, "native_provider_visibility_policy_conflict")
 	}
 	backend, ok := cfg.CI.Backends[desired.CIBackend]
@@ -280,6 +284,9 @@ func (s *Service) planRepositoryOnboarding(ctx context.Context, fullName string,
 		work.readback.Changes = append(work.readback.Changes, "persist_and_activate_repository_configuration")
 	}
 	projection := cfg.Forgejo.ToForgejoIntegrationConfig()
+	if cfg.Forgejo.AllowPublicRepos {
+		projection.PrivateRepos = repo.Private
+	}
 	projection.RepoMap = map[string]forgejointegration.RepoMapping{fullName: {Owner: parts[0], Repo: parts[1], Enabled: &enabled, BaseBranch: repo.DefaultBranch, AutoPR: &autoPR, DelegatedMergeMethod: desired.MergeMethod, FastForwardAck: ack}}
 	projection, err = forgejointegration.LoadTokenFile(projection)
 	if err != nil {
